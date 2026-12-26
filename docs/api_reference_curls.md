@@ -6,6 +6,26 @@ Use these commands to interact with your deployed Digital Memory Engine.
 - **Production**: `https://digital-memory-engine.onrender.com/api/v1`
 - **Local**: `http://localhost:8082/api/v1`
 
+## Authentication
+
+Create an account before calling the protected APIs. The password must be at least 8 characters and include a number and a special character.
+
+```bash
+curl -X POST "https://digital-memory-engine.onrender.com/api/v1/auth/signup" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "username": "your-username",
+    "password": "your-password1!"
+  }'
+```
+
+Use HTTP Basic authentication on protected endpoints:
+
+```bash
+curl --user "your-username:your-password1!" \
+  "https://digital-memory-engine.onrender.com/api/v1/auth/me"
+```
+
 ---
 
 ## 1. Memories
@@ -14,28 +34,30 @@ Use these commands to interact with your deployed Digital Memory Engine.
 ```bash
 curl -X POST "https://digital-memory-engine.onrender.com/api/v1/memories" \
   -H "Content-Type: application/json" \
-  -H "Authorization: Basic [YOUR_AUTH_HEADER]" \
+  --user "your-username:your-password1!" \
   -d '{
-    "content": "Learned about Kafka partitions today. They allow parallel processing within a topic."
+    "title": "Kafka partitions",
+    "content": "Learned about Kafka partitions today. They allow parallel processing within a topic.",
+    "importanceScore": 5
   }'
 ```
 
 ### Get All Memories (Paginated)
 ```bash
 curl "https://digital-memory-engine.onrender.com/api/v1/memories?page=0&size=10" \
-  -H "Authorization: Basic [YOUR_AUTH_HEADER]"
+  --user "your-username:your-password1!"
 ```
 
 ### Get Single Memory
 ```bash
 curl "https://digital-memory-engine.onrender.com/api/v1/memories/1" \
-  -H "Authorization: Basic [YOUR_AUTH_HEADER]"
+  --user "your-username:your-password1!"
 ```
 
 ### Archive (Soft Delete) Memory
 ```bash
 curl -X DELETE "https://digital-memory-engine.onrender.com/api/v1/memories/1" \
-  -H "Authorization: Basic [YOUR_AUTH_HEADER]"
+  --user "your-username:your-password1!"
 ```
 
 ---
@@ -46,7 +68,7 @@ curl -X DELETE "https://digital-memory-engine.onrender.com/api/v1/memories/1" \
 ```bash
 curl -X POST "https://digital-memory-engine.onrender.com/api/v1/ask" \
   -H "Content-Type: application/json" \
-  -H "Authorization: Basic [YOUR_AUTH_HEADER]" \
+  --user "your-username:your-password1!" \
   -d '{
     "question": "What have I learned about distributed systems?"
   }'
@@ -56,7 +78,7 @@ curl -X POST "https://digital-memory-engine.onrender.com/api/v1/ask" \
 ```bash
 curl -X POST "https://digital-memory-engine.onrender.com/api/v1/search" \
   -H "Content-Type: application/json" \
-  -H "Authorization: Basic [YOUR_AUTH_HEADER]" \
+  --user "your-username:your-password1!" \
   -d '{
     "query": "kafka config",
     "limit": 5
@@ -70,7 +92,7 @@ curl -X POST "https://digital-memory-engine.onrender.com/api/v1/search" \
 ### Get Related Memories
 ```bash
 curl "https://digital-memory-engine.onrender.com/api/v1/relationships/memory/1" \
-  -H "Authorization: Basic [YOUR_AUTH_HEADER]"
+  --user "your-username:your-password1!"
 ```
 
 ---

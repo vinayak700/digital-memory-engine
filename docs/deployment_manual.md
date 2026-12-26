@@ -11,7 +11,8 @@ I have optimized the project for a split deployment: **Render** for the backend 
    - Connect your repository.
    - Render will detect `render.yaml` and create the `digital-memory-engine` service.
 3. **Environment Variables**:
-   - Fill in the values from your [secrets.env](file:///Users/vinayakg08/.gemini/antigravity/brain/f3dd8f00-b0f5-4f68-86ed-3497e170a5c8/secrets.env) when prompted.
+   - Configure the variables declared in `render.yaml`: `GEMINI_API_KEY`, `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `KAFKA_USER`, and `KAFKA_PASSWORD`.
+   - Set `DB_URL` to the complete PostgreSQL JDBC URL, including its hostname and port.
 
 ---
 
@@ -38,7 +39,7 @@ To prevent your backend from sleeping (spinning down after 15 mins of inactivity
 2. Click **"Add New Monitor"**.
 3. **Monitor Type**: Select **"HTTP(s)"**.
 4. **Friendly Name**: `Digital Memory Backend`
-5. **URL**: `https://digital-memory-engine.onrender.com/actuator/health`
+5. **URL**: `https://digital-memory-engine.onrender.com/actuator/health/readiness`
 6. **Monitoring Interval**: Set to **5 minutes** (Critical).
 7. Click **Create Monitor**.
 

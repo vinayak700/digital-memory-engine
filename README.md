@@ -62,9 +62,9 @@ The **Digital Memory Engine** is a production-grade Java/Spring Boot system desi
 *   Maven 3.8+
 *   Environment Variables (See `application.properties`):
     *   `GEMINI_API_KEY`
-    *   `SPRING_DATASOURCE_URL`
-    *   `SPRING_KAFKA_BOOTSTRAP_SERVERS`
-    *   `SPRING_DATA_REDIS_HOST`
+    *   `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`
+    *   `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`
+    *   `KAFKA_USER`, `KAFKA_PASSWORD`
 
 ### Run Locally
 ```bash
