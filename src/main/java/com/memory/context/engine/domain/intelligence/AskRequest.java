@@ -49,6 +49,11 @@ public class AskRequest {
     private Long segmentId;
 
     /**
+     * Optional persistent encrypted thread ID for cross-device working memory continuity.
+     */
+    private Long threadId;
+
+    /**
      * Optional recent conversation turns (working memory) for multi-turn follow-up recall.
      */
     @jakarta.validation.Valid

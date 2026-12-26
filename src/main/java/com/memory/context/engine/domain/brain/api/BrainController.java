@@ -23,7 +23,14 @@ public class BrainController {
     private final BrainConsolidationService brainService;
     private final com.memory.context.engine.domain.cognition.CognitiveDynamicsService cognitiveDynamicsService;
     private final com.memory.context.engine.domain.cognition.BrainXRayService brainXRayService;
+    private final com.memory.context.engine.domain.cognition.BrainDigestService brainDigestService;
     private final com.memory.context.engine.domain.cognition.DecisionSimulatorService decisionSimulatorService;
+    private final com.memory.context.engine.domain.memory.service.MemoryService memoryService;
+
+    @GetMapping("/brain/digest")
+    public ResponseEntity<com.memory.context.engine.domain.cognition.BrainDigestService.BrainDigest> getDigest() {
+        return ResponseEntity.ok(brainDigestService.getDigest(currentUser()));
+    }
 
     @GetMapping("/brain/dynamics")
     public ResponseEntity<com.memory.context.engine.domain.cognition.CognitiveDynamicsService.DynamicsSnapshot> getDynamics() {
@@ -33,6 +40,14 @@ public class BrainController {
     @GetMapping("/brain/xray")
     public ResponseEntity<com.memory.context.engine.domain.cognition.BrainXRayService.XRaySnapshot> getXRay() {
         return ResponseEntity.ok(brainXRayService.analyzeForUser(currentUser()));
+    }
+
+    @PostMapping("/brain/open-loops/{memoryId}/resolve")
+    public ResponseEntity<Map<String, Object>> resolveOpenLoop(
+            @PathVariable Long memoryId,
+            @RequestBody(required = false) ResolveLoopRequest request) {
+        return ResponseEntity.ok(memoryService.resolveOpenLoop(
+                memoryId, request != null ? request.note() : null));
     }
 
     @PostMapping("/brain/decide")
@@ -117,4 +132,6 @@ public class BrainController {
     }
 
     public record ExportRequest(String passphrase) {}
+
+    public record ResolveLoopRequest(String note) {}
 }

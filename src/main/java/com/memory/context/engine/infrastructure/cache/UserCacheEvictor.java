@@ -39,6 +39,7 @@ public class UserCacheEvictor {
     private final Executor taskExecutor;
     private final org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.search.service.SearchService> searchServiceProvider;
     private final org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.cognition.BrainXRayService> xrayServiceProvider;
+    private final org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.cognition.BrainDigestService> digestServiceProvider;
 
     public UserCacheEvictor(
             CacheManager cacheManager,
@@ -47,7 +48,8 @@ public class UserCacheEvictor {
             SemanticCacheService semanticCacheService,
             @Qualifier("taskExecutor") Executor taskExecutor,
             org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.search.service.SearchService> searchServiceProvider,
-            org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.cognition.BrainXRayService> xrayServiceProvider) {
+            org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.cognition.BrainXRayService> xrayServiceProvider,
+            org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.cognition.BrainDigestService> digestServiceProvider) {
         this.cacheManager = cacheManager;
         this.redisTemplate = redisTemplate;
         this.stringRedisTemplate = stringRedisTemplate;
@@ -55,6 +57,7 @@ public class UserCacheEvictor {
         this.taskExecutor = taskExecutor;
         this.searchServiceProvider = searchServiceProvider;
         this.xrayServiceProvider = xrayServiceProvider;
+        this.digestServiceProvider = digestServiceProvider;
     }
 
     /**
@@ -94,6 +97,8 @@ public class UserCacheEvictor {
         runAfterCommit(() -> {
             var xray = xrayServiceProvider.getIfAvailable();
             if (xray != null) xray.evictL1ForUser(userId);
+            var digest = digestServiceProvider.getIfAvailable();
+            if (digest != null) digest.evict(userId);
             taskExecutor.execute(() -> {
                 String escaped = escapeRedisGlob(userId);
                 safeDeletePattern(() -> deleteKeysByPattern(CacheNames.GRAPH + "::user:" + escaped + ":*"), userId);
@@ -128,6 +133,8 @@ public class UserCacheEvictor {
         if (search != null) search.evictL1ForUser(userId);
         var xray = xrayServiceProvider.getIfAvailable();
         if (xray != null) xray.evictL1ForUser(userId);
+        var digest = digestServiceProvider.getIfAvailable();
+        if (digest != null) digest.evict(userId);
     }
 
     private void evictSingleMemory(String userId, Long memoryId) {
