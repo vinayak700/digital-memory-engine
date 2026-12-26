@@ -5,6 +5,7 @@ services:
     env: docker
     dockerContext: .
     dockerfilePath: Dockerfile
+    healthCheckPath: /actuator/health/readiness
     plan: free
     region: singapore # Closest to Mumbai if Mumbai is not available
     envVars:
@@ -29,4 +30,20 @@ services:
       - key: KAFKA_PASSWORD
         sync: false
       - key: SEMANTIC_CACHE_SIMILARITY_THRESHOLD
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: JWT_COOKIE_SECURE
+        value: "true"
+      - key: JWT_COOKIE_SAME_SITE
+        value: "None"
+      - key: APP_KAFKA_ENABLED
+        value: "false"
+      - key: GEMINI_API_URL
+        value: "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+      - key: APP_AUTH_EXPOSE_DEV_RESET
+        value: "false"
+      - key: BRAIN_MASTER_KEY
         sync: false
