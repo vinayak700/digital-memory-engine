@@ -5,8 +5,10 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.util.List;
+
 /**
- * Search result DTO with memory info and similarity score.
+ * Search result DTO enriched with composite ranking signals.
  */
 @Data
 @NoArgsConstructor
@@ -17,4 +19,7 @@ public class SearchResult {
     private String title;
     private String content;
     private double similarityScore;
+    private Integer importanceScore;
+    private List<String> tags;
+    private Double avgOutcome;
 }

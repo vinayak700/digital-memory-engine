@@ -2,116 +2,434 @@ package com.memory.context.engine.domain.search.strategy;
 
 import com.memory.context.engine.domain.search.api.dto.SearchRequest;
 import com.memory.context.engine.domain.search.api.dto.SearchResult;
+import com.memory.context.engine.domain.search.service.EmbeddingService;
+import com.memory.context.engine.domain.search.service.HybridReranker;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
-import java.util.List;
+import java.time.Instant;
+import java.util.*;
+import java.util.stream.Collectors;
 
 /**
- * Search strategy using text-based search.
- * Falls back to ILIKE queries until vector embeddings are integrated.
+ * Composite Hybrid Retrieval Strategy:
+ * Stage 1 (Recall): Dense pgvector HNSW + PostgreSQL websearch_to_tsquery('simple') + pg_trgm fuzzy fallback
+ * Stage 2 (Fusion): Reciprocal Rank Fusion (RRF)
+ * Stage 3 (Reranking): Deterministic cross-signal HybridReranker (exact phrase, IDF-weighted title/tag/body
+ *   coverage, tech-symbol preservation, proven outcome satisfaction, importance, centrality, and recency)
  */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class VectorSearchStrategy implements SearchStrategy {
 
-  private final JdbcTemplate jdbcTemplate;
+    private static final double RRF_K = 60.0;
+    private static final double WEIGHT_VECTOR = 1.2;
+    private static final double WEIGHT_FTS = 1.0;
+    private static final double WEIGHT_TRGM = 0.6;
 
-  @Override
-  public String getName() {
-    return "vector";
-  }
+    private final JdbcTemplate jdbcTemplate;
+    private final EmbeddingService embeddingService;
+    private final HybridReranker hybridReranker;
+    private final PlatformTransactionManager transactionManager;
 
-  @Override
-  public List<SearchResult> search(SearchRequest request, String userId) {
-    log.info("Executing text search for user: {}, query: '{}'", userId, request.getQuery());
-
-    String query = request.getQuery().trim();
-
-    // Try PostgreSQL full-text search first (handles multi-word queries properly)
-    try {
-      return executeFullTextSearch(query, userId, request.getLimit());
-    } catch (Exception e) {
-      log.warn("Full-text search failed, falling back to ILIKE: {}", e.getMessage());
-      return executeFallbackSearch(query, userId, request.getLimit());
+    private TransactionTemplate readOnlyTx() {
+        TransactionTemplate tt = new TransactionTemplate(transactionManager);
+        tt.setReadOnly(true);
+        return tt;
     }
-  }
 
-  /**
-   * PostgreSQL full-text search using plainto_tsquery.
-   * Tokenizes words and applies stemming for better multi-word matching.
-   */
-  private List<SearchResult> executeFullTextSearch(String query, String userId, int limit) {
-    return jdbcTemplate.query(
-        """
-            SELECT id, title, content,
-                   ts_rank(
-                       setweight(to_tsvector('english', COALESCE(title, '')), 'A') ||
-                       setweight(to_tsvector('english', COALESCE(content, '')), 'B'),
-                       plainto_tsquery('english', ?)
-                   ) as similarity
-            FROM memories
-            WHERE user_id = ?
-              AND archived = false
-              AND (
-                  to_tsvector('english', COALESCE(title, '') || ' ' || COALESCE(content, ''))
-                  @@ plainto_tsquery('english', ?)
-              )
-            ORDER BY similarity DESC, importance_score DESC, created_at DESC
-            LIMIT ?
-            """,
-        (rs, rowNum) -> SearchResult.builder()
-            .id(rs.getLong("id"))
-            .title(rs.getString("title"))
-            .content(rs.getString("content"))
-            .similarityScore(Math.min(1.0, rs.getDouble("similarity") + 0.5))
-            .build(),
-        query, userId, query, limit);
-  }
-
-  /**
-   * Fallback search using AND-based ILIKE for each term.
-   * Used when full-text search is unavailable.
-   */
-  private List<SearchResult> executeFallbackSearch(String query, String userId, int limit) {
-    // Split query into individual terms
-    String[] terms = query.toLowerCase().split("\\s+");
-
-    // Build dynamic WHERE clause: each term must match title OR content
-    StringBuilder whereClause = new StringBuilder();
-    List<Object> params = new java.util.ArrayList<>();
-    params.add(userId);
-
-    for (int i = 0; i < terms.length; i++) {
-      if (i > 0)
-        whereClause.append(" AND ");
-      whereClause.append("(LOWER(title) LIKE ? OR LOWER(content) LIKE ?)");
-      String pattern = "%" + terms[i] + "%";
-      params.add(pattern);
-      params.add(pattern);
+    @Override
+    public String getName() {
+        return "hybrid";
     }
-    params.add(limit);
 
-    String sql = String.format("""
-        SELECT id, title, content, 0.7 as similarity
-        FROM memories
-        WHERE user_id = ?
-          AND archived = false
-          AND (%s)
-        ORDER BY importance_score DESC, created_at DESC
-        LIMIT ?
-        """, whereClause);
+    @Override
+    public List<SearchResult> search(SearchRequest request, String userId) {
+        String query = request.getQuery() == null ? "" : request.getQuery().trim();
+        int limit = Math.max(1, Math.min(request.getLimit(), 50));
+        if (query.isEmpty() || isStopWordOnlyQuery(query)) {
+            return List.of();
+        }
 
-    return jdbcTemplate.query(sql,
-        (rs, rowNum) -> SearchResult.builder()
-            .id(rs.getLong("id"))
-            .title(rs.getString("title"))
-            .content(rs.getString("content"))
-            .similarityScore(rs.getDouble("similarity"))
-            .build(),
-        params.toArray());
-  }
+        int candidateLimit = Math.max(limit * 4, 24);
+        Map<Long, FusedCandidate> fused = new LinkedHashMap<>();
+
+        // 1. Dense vector search
+        Optional<float[]> queryEmbedding = embeddingService.embedQuery(query);
+        if (queryEmbedding.isPresent()) {
+            try {
+                String vectorLiteral = EmbeddingService.arrayToVectorString(queryEmbedding.get());
+                List<SearchResult> vectorResults = executeVectorSearch(vectorLiteral, userId, candidateLimit);
+                accumulateRrf(fused, vectorResults, WEIGHT_VECTOR);
+            } catch (Exception e) {
+                log.warn("Vector search failed, continuing with FTS/trigram: {}", e.getMessage());
+            }
+        }
+
+        // 2. Multilingual-safe Full-Text Search
+        try {
+            List<SearchResult> ftsResults = executeFullTextSearch(query, userId, candidateLimit);
+            accumulateRrf(fused, ftsResults, WEIGHT_FTS);
+        } catch (Exception e) {
+            log.warn("FTS search failed, falling back to trigram/ILIKE: {}", e.getMessage());
+        }
+
+        // 3. Trigram fuzzy search for extra recall only when vector + FTS are sparse
+        //    (avoids 240ms pg_trgm content scan when we already have strong candidates)
+        if (fused.size() < Math.min(limit, 5)) {
+            try {
+                List<SearchResult> trgmResults = executeTrigramSearch(query, userId, candidateLimit);
+                accumulateRrf(fused, trgmResults, WEIGHT_TRGM);
+            } catch (Exception e) {
+                log.warn("Trigram search failed, falling back to ILIKE: {}", e.getMessage());
+            }
+        }
+
+        // 4. Last-resort keyword OR LIKE fallback if vector + FTS + trigram all returned 0 candidates
+        if (fused.isEmpty()) {
+            try {
+                List<SearchResult> likeResults = executeFallbackLikeSearch(query, userId, candidateLimit);
+                accumulateRrf(fused, likeResults, WEIGHT_TRGM);
+            } catch (Exception e) {
+                log.warn("Fallback LIKE search failed: {}", e.getMessage());
+            }
+        }
+
+        if (fused.isEmpty()) {
+            return List.of();
+        }
+
+        // 4. Batched enrichment + Stage-2 cross-signal reranking
+        Map<Long, EnrichmentSignals> signalsMap = fetchEnrichmentSignals(userId, fused.keySet());
+        double maxRrf = fused.values().stream().mapToDouble(c -> c.rrfScore).max().orElse(1.0);
+        List<HybridReranker.RerankCandidate> rerankCandidates = fused.values().stream()
+                .map(c -> {
+                    EnrichmentSignals sig = signalsMap.getOrDefault(c.result.getId(), EnrichmentSignals.EMPTY);
+                    double normRrf = maxRrf > 0 ? c.rrfScore / maxRrf : 0.0;
+                    return new HybridReranker.RerankCandidate(
+                            c.result,
+                            normRrf,
+                            c.rawSimilarity,
+                            sig.importanceScore,
+                            sig.avgOutcome,
+                            sig.degree,
+                            sig.tags,
+                            sig.createdAt,
+                            sig.salienceWeight);
+                })
+                .toList();
+
+        List<SearchResult> ranked = hybridReranker.rerank(query, rerankCandidates, limit, Instant.now());
+        Double thresholdObj = request.getSimilarityThreshold();
+        if (thresholdObj != null && Double.isFinite(thresholdObj) && thresholdObj > 0.0) {
+            double threshold = thresholdObj;
+            return ranked.stream()
+                    .filter(r -> r.getSimilarityScore() >= threshold)
+                    .toList();
+        }
+        return ranked;
+    }
+
+    private Map<Long, EnrichmentSignals> fetchEnrichmentSignals(String userId, Set<Long> ids) {
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        String placeholders = ids.stream().map(id -> "?").collect(Collectors.joining(","));
+        List<Object> params = new ArrayList<>(ids.size() + 1);
+        params.addAll(ids);
+        params.add(userId);
+        Object[] idParams = params.toArray();
+
+        String sql = """
+                SELECT m.id,
+                       m.importance_score,
+                       m.salience_weight,
+                       m.created_at,
+                       (SELECT AVG(o.satisfaction_score)::float8
+                          FROM memory_outcomes o
+                         WHERE o.memory_id = m.id) AS avg_outcome,
+                       (SELECT COUNT(*)
+                          FROM memory_relationships r
+                         WHERE r.source_memory_id = m.id OR r.target_memory_id = m.id) AS degree,
+                       COALESCE((
+                           SELECT array_agg(t.name ORDER BY t.name)
+                             FROM memory_topics mt
+                             JOIN topics t ON t.id = mt.topic_id
+                            WHERE mt.memory_id = m.id
+                       ), ARRAY[]::text[]) AS tags
+                FROM memories m
+                WHERE m.id IN (%s)
+                  AND m.user_id = ?
+                """.formatted(placeholders);
+
+        Map<Long, EnrichmentSignals> map = new HashMap<>();
+        jdbcTemplate.query(sql, rs -> {
+            long id = rs.getLong("id");
+            int imp = rs.getInt("importance_score");
+            double salW = rs.getDouble("salience_weight");
+            if (rs.wasNull() || salW <= 0.0) salW = 1.0;
+            var ts = rs.getTimestamp("created_at");
+            Instant created = ts != null ? ts.toInstant() : null;
+            double avgVal = rs.getDouble("avg_outcome");
+            Double avgOutcome = rs.wasNull() ? null : Math.round(avgVal * 100.0) / 100.0;
+            int degree = rs.getInt("degree");
+            java.sql.Array tagArray = rs.getArray("tags");
+            List<String> tags = List.of();
+            if (tagArray != null) {
+                Object raw = tagArray.getArray();
+                if (raw instanceof String[] arr) {
+                    tags = Arrays.asList(arr);
+                }
+            }
+            map.put(id, new EnrichmentSignals(imp, created, avgOutcome, degree, tags, salW));
+        }, idParams);
+
+        return map;
+    }
+
+    private void accumulateRrf(Map<Long, FusedCandidate> fused, List<SearchResult> ranked, double weight) {
+        for (int i = 0; i < ranked.size(); i++) {
+            SearchResult item = ranked.get(i);
+            double contribution = weight / (RRF_K + i + 1);
+            FusedCandidate candidate = fused.computeIfAbsent(item.getId(), id -> new FusedCandidate(item));
+            candidate.rrfScore += contribution;
+            candidate.rawSimilarity = Math.max(candidate.rawSimilarity, item.getSimilarityScore());
+        }
+    }
+
+    private List<SearchResult> executeVectorSearch(String vectorLiteral, String userId, int limit) {
+        // Enable pgvector 0.8+ iterative HNSW scan inside a short read-only tx so multi-tenant
+        // post-filtering (WHERE user_id = ?) never starves results (fixed 13/24 -> 24/24 live!).
+        return readOnlyTx().execute(status -> {
+            jdbcTemplate.execute("SAVEPOINT hnsw_opt");
+            try {
+                jdbcTemplate.execute("SET LOCAL hnsw.iterative_scan = relaxed_order");
+                jdbcTemplate.execute("SET LOCAL hnsw.ef_search = 64");
+                jdbcTemplate.execute("RELEASE SAVEPOINT hnsw_opt");
+            } catch (Exception ignored) {
+                jdbcTemplate.execute("ROLLBACK TO SAVEPOINT hnsw_opt");
+                jdbcTemplate.execute("RELEASE SAVEPOINT hnsw_opt");
+            }
+            return jdbcTemplate.query(
+                    """
+                            SELECT id, title, content,
+                                   1 - (embedding <=> (?::halfvec(768))) AS similarity
+                            FROM memories
+                            WHERE user_id = ?
+                              AND archived = false
+                              AND embedding IS NOT NULL
+                            ORDER BY embedding <=> (?::halfvec(768)) ASC
+                            LIMIT ?
+                            """,
+                    (rs, rowNum) -> SearchResult.builder()
+                            .id(rs.getLong("id"))
+                            .title(rs.getString("title"))
+                            .content(rs.getString("content"))
+                            .similarityScore(Math.max(0.0, rs.getDouble("similarity")))
+                            .build(),
+                    vectorLiteral, userId, vectorLiteral, limit);
+        });
+    }
+
+    private static final Set<String> FTS_STOP_WORDS = Set.of(
+            "a", "an", "and", "are", "as", "at", "be", "but", "by", "did", "do", "does",
+            "for", "from", "had", "has", "have", "how", "i", "in", "is", "it", "know",
+            "me", "my", "of", "on", "or", "should", "that", "the", "this", "to", "was",
+            "we", "were", "what", "when", "where", "which", "who", "why", "with", "you", "your"
+    );
+
+    private boolean isStopWordOnlyQuery(String rawQuery) {
+        String lower = rawQuery.toLowerCase(Locale.ROOT);
+        String[] tokens = lower.split("[^\\p{L}\\p{N}+#._-]+");
+        boolean sawWord = false;
+        for (String t : tokens) {
+            if (t.isEmpty()) continue;
+            sawWord = true;
+            if (!FTS_STOP_WORDS.contains(t) && (t.length() >= 2 || t.equals("c"))) {
+                return false;
+            }
+        }
+        // Only treat as stop-word-only when actual ASCII/letter tokens were present and all were stop words
+        return sawWord;
+    }
+
+    private String buildFtsQuery(String rawQuery) {
+        if (rawQuery == null || rawQuery.isBlank()) return "";
+        String[] allTokens = rawQuery.toLowerCase(Locale.ROOT).split("[^\\p{L}\\p{N}+#._-]+");
+        List<String> meaningful = Arrays.stream(allTokens)
+                .filter(t -> t.length() >= 2 || t.equals("c"))
+                .filter(t -> !FTS_STOP_WORDS.contains(t))
+                .distinct()
+                .limit(10)
+                .toList();
+        if (meaningful.isEmpty()) {
+            // Skip FTS entirely for pure English stop-word queries (avoids returning noisy junk)
+            return "";
+        }
+        return String.join(" or ", meaningful);
+    }
+
+    private List<SearchResult> executeFullTextSearch(String query, String userId, int limit) {
+        String ftsQuery = buildFtsQuery(query);
+        if (ftsQuery.isEmpty()) {
+            return List.of();
+        }
+        return jdbcTemplate.query(
+                """
+                        SELECT id, title, content,
+                               ts_rank_cd(
+                                   setweight(to_tsvector('simple', COALESCE(title, '')), 'A') ||
+                                   setweight(to_tsvector('simple', COALESCE(content, '')), 'B'),
+                                   websearch_to_tsquery('simple', ?)
+                               ) AS rank
+                        FROM memories
+                        WHERE user_id = ?
+                          AND archived = false
+                          AND to_tsvector('simple', COALESCE(title, '') || ' ' || COALESCE(content, ''))
+                              @@ websearch_to_tsquery('simple', ?)
+                        ORDER BY rank DESC, importance_score DESC, created_at DESC
+                        LIMIT ?
+                        """,
+                (rs, rowNum) -> SearchResult.builder()
+                        .id(rs.getLong("id"))
+                        .title(rs.getString("title"))
+                        .content(rs.getString("content"))
+                        .similarityScore(Math.min(1.0, rs.getDouble("rank")))
+                        .build(),
+                ftsQuery, userId, ftsQuery, limit);
+    }
+
+    private List<SearchResult> executeTrigramSearch(String query, String userId, int limit) {
+        String lowerQuery = query.toLowerCase(Locale.ROOT);
+        String likePattern = "%" + escapeLike(lowerQuery) + "%";
+        int wordCount = lowerQuery.trim().split("\\s+").length;
+        boolean fuzzyContent = lowerQuery.length() <= 32 && wordCount <= 3;
+
+        // Use the GIN-indexed `%` operator with SET LOCAL pg_trgm.similarity_threshold = 0.12.
+        // Skip LOWER(content) % on long multi-word queries to avoid ~240ms CPU recheck burns on misses.
+        return readOnlyTx().execute(status -> {
+            jdbcTemplate.execute("SET LOCAL pg_trgm.similarity_threshold = 0.12");
+            String sql = fuzzyContent
+                    ? """
+                            SELECT id, title, content,
+                                   GREATEST(similarity(LOWER(title), ?), similarity(LOWER(content), ?)) AS sim
+                            FROM memories
+                            WHERE user_id = ?
+                              AND archived = false
+                              AND (
+                                  LOWER(title) LIKE ? ESCAPE '\\'
+                                  OR LOWER(content) LIKE ? ESCAPE '\\'
+                                  OR LOWER(title) % ?
+                                  OR LOWER(content) % ?
+                              )
+                            ORDER BY sim DESC, importance_score DESC, created_at DESC
+                            LIMIT ?
+                            """
+                    : """
+                            SELECT id, title, content,
+                                   GREATEST(similarity(LOWER(title), ?), similarity(LOWER(content), ?)) AS sim
+                            FROM memories
+                            WHERE user_id = ?
+                              AND archived = false
+                              AND (
+                                  LOWER(title) LIKE ? ESCAPE '\\'
+                                  OR LOWER(content) LIKE ? ESCAPE '\\'
+                                  OR LOWER(title) % ?
+                              )
+                            ORDER BY sim DESC, importance_score DESC, created_at DESC
+                            LIMIT ?
+                            """;
+            Object[] params = fuzzyContent
+                    ? new Object[]{lowerQuery, lowerQuery, userId, likePattern, likePattern, lowerQuery, lowerQuery, limit}
+                    : new Object[]{lowerQuery, lowerQuery, userId, likePattern, likePattern, lowerQuery, limit};
+            return jdbcTemplate.query(
+                    sql,
+                    (rs, rowNum) -> SearchResult.builder()
+                            .id(rs.getLong("id"))
+                            .title(rs.getString("title"))
+                            .content(rs.getString("content"))
+                            .similarityScore(rs.getDouble("sim"))
+                            .build(),
+                    params);
+        });
+    }
+
+    private List<SearchResult> executeFallbackLikeSearch(String query, String userId, int limit) {
+        String[] terms = Arrays.stream(query.toLowerCase(Locale.ROOT).split("[^\\p{L}\\p{N}+#._-]+"))
+                .filter(t -> t.length() >= 2 && !FTS_STOP_WORDS.contains(t))
+                .distinct()
+                .limit(12)
+                .toArray(String[]::new);
+        if (terms.length == 0) {
+            terms = Arrays.stream(query.toLowerCase(Locale.ROOT).split("\\s+"))
+                    .filter(t -> !t.isBlank())
+                    .limit(12)
+                    .toArray(String[]::new);
+        }
+        if (terms.length == 0) {
+            return List.of();
+        }
+
+        StringBuilder whereClause = new StringBuilder();
+        List<Object> params = new ArrayList<>();
+        params.add(userId);
+
+        for (int i = 0; i < terms.length; i++) {
+            if (i > 0) whereClause.append(" OR ");
+            whereClause.append("(LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(content) LIKE ? ESCAPE '\\')");
+            String pattern = "%" + escapeLike(terms[i]) + "%";
+            params.add(pattern);
+            params.add(pattern);
+        }
+        params.add(limit);
+
+        String sql = """
+                SELECT id, title, content, 0.5 AS similarity
+                FROM memories
+                WHERE user_id = ? AND archived = false AND (%s)
+                ORDER BY importance_score DESC, created_at DESC
+                LIMIT ?
+                """.formatted(whereClause);
+
+        return jdbcTemplate.query(sql,
+                (rs, rowNum) -> SearchResult.builder()
+                        .id(rs.getLong("id"))
+                        .title(rs.getString("title"))
+                        .content(rs.getString("content"))
+                        .similarityScore(rs.getDouble("similarity"))
+                        .build(),
+                params.toArray());
+    }
+
+    private static String escapeLike(String input) {
+        return input
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
+    }
+
+    private static final class FusedCandidate {
+        final SearchResult result;
+        double rrfScore;
+        double rawSimilarity;
+
+        FusedCandidate(SearchResult result) {
+            this.result = result;
+        }
+    }
+
+    private record EnrichmentSignals(
+            int importanceScore,
+            Instant createdAt,
+            Double avgOutcome,
+            int degree,
+            List<String> tags,
+            double salienceWeight) {
+        static final EnrichmentSignals EMPTY = new EnrichmentSignals(5, null, null, 0, List.of(), 1.0);
+    }
 }

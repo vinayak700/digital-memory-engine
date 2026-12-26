@@ -1,8 +1,10 @@
 package com.memory.context.engine.domain.memory.service;
 
+import com.memory.context.engine.domain.audit.repository.AuditRepository;
 import com.memory.context.engine.domain.common.exception.AccessDeniedException;
 import com.memory.context.engine.domain.common.exception.InvalidMemoryStateException;
 import com.memory.context.engine.domain.common.exception.ResourceNotFoundException;
+import com.memory.context.engine.domain.intelligence.GeminiService;
 import com.memory.context.engine.domain.intelligence.KeywordExtractionService;
 import com.memory.context.engine.domain.memory.api.dto.CreateMemoryRequest;
 import com.memory.context.engine.domain.memory.api.dto.MemoryResponse;
@@ -13,29 +15,32 @@ import com.memory.context.engine.domain.memory.event.MemoryCreatedEvent;
 import com.memory.context.engine.domain.memory.event.MemoryUpdatedEvent;
 import com.memory.context.engine.domain.memory.mapper.MemoryMapper;
 import com.memory.context.engine.domain.memory.repository.MemoryRepository;
+import com.memory.context.engine.domain.media.repository.MemoryMediaRepository;
+import com.memory.context.engine.domain.media.storage.MediaObjectStorageService;
 import com.memory.context.engine.domain.relationship.repository.MemoryRelationshipRepository;
-import com.memory.context.engine.domain.audit.repository.AuditRepository;
+import com.memory.context.engine.domain.topic.entity.Topic;
+import com.memory.context.engine.domain.topic.repository.TopicRepository;
 import com.memory.context.engine.infrastructure.cache.CacheNames;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
 import org.springframework.cache.annotation.Cacheable;
-import org.springframework.cache.annotation.Caching;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.redis.core.Cursor;
+import org.springframework.data.redis.core.RedisCallback;
+import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.util.HashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
+import java.util.*;
 
 /**
- * Service layer for Memory operations.
- * Handles business logic, authorization, caching, events, and transaction
- * management.
+ * Service layer for Memory CRUD operations with strict multi-tenancy,
+ * user-scoped fail-open caching, topic/tag syncing, and transactional outbox events.
  */
 @Slf4j
 @Service
@@ -44,210 +49,412 @@ public class MemoryService {
 
     private final MemoryRepository memoryRepository;
     private final MemoryRelationshipRepository relationshipRepository;
+    private final MemoryMediaRepository mediaRepository;
+    private final MediaObjectStorageService mediaObjectStorageService;
     private final AuditRepository auditRepository;
+    private final TopicRepository topicRepository;
     private final MemoryMapper memoryMapper;
     private final ApplicationEventPublisher eventPublisher;
     private final KeywordExtractionService keywordExtractionService;
-
-    // ==================================================
-    // CREATE
-    // ==================================================
+    private final com.memory.context.engine.infrastructure.cache.UserCacheEvictor userCacheEvictor;
+    private final com.memory.context.engine.domain.brain.service.BrainConsolidationService brainService;
+    private final com.memory.context.engine.domain.llm.UserLlmConnectionService llmConnectionService;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
 
     @Transactional
-    @Caching(evict = {
-            @CacheEvict(value = CacheNames.MEMORY_LISTS, allEntries = true),
-            @CacheEvict(value = "search-results", allEntries = true)
-    })
     public MemoryResponse createMemory(CreateMemoryRequest request) {
         String userId = currentUser();
-        log.info("Creating memory for user: {}, title: {}", userId, request.getTitle());
+        log.info("Creating memory for user={}, title='{}'", userId, request.getTitle());
 
-        // Auto-extract context metadata if not provided
+        if (request.getSegmentId() != null) {
+            brainService.validateSegmentOwnership(userId, request.getSegmentId());
+        }
+
         Map<String, Object> context = request.getContext();
         if (context == null || context.isEmpty()) {
-            log.debug("Auto-extracting context metadata for memory");
             context = keywordExtractionService.extractContextMetadata(
                     request.getTitle(),
                     request.getContent());
         }
 
+        var salience = com.memory.context.engine.domain.cognition.SalienceClassifier.classify(
+                request.getTitle(), request.getContent(), request.getImportanceScore());
+
         Memory memory = Memory.builder()
                 .userId(userId)
-                .title(request.getTitle())
+                .title(request.getTitle().trim())
                 .content(request.getContent())
                 .importanceScore(request.getImportanceScore())
+                .salienceType(salience.type().name())
+                .salienceWeight(salience.weight())
                 .context(context)
                 .archived(false)
+                .segmentId(request.getSegmentId())
+                .validFrom(java.time.Instant.now())
+                .topics(resolveTopics(userId, request.getTags()))
                 .build();
 
         Memory saved = memoryRepository.save(memory);
-        log.debug("Memory created with id: {}, keywords: {}", saved.getId(),
-                context.get("keywords"));
 
-        // Publish domain event
         eventPublisher.publishEvent(new MemoryCreatedEvent(
                 saved.getId(),
                 userId,
                 saved.getTitle(),
                 saved.getImportanceScore()));
 
+        evictUserCaches(userId, null);
         return memoryMapper.toResponse(saved);
     }
 
-    // ==================================================
-    // READ
-    // ==================================================
-
     @Transactional(readOnly = true)
-    @Cacheable(value = CacheNames.MEMORIES, key = "#id")
+    @Cacheable(value = CacheNames.MEMORIES, key = "'user:' + #root.target.currentUser() + ':id:' + #id")
     public MemoryResponse getMemory(Long id) {
-        log.debug("Fetching memory id: {} for user: {}", id, currentUser());
         Memory memory = loadAndAuthorize(id);
         return memoryMapper.toResponse(memory);
     }
 
     @Transactional(readOnly = true)
-    @Cacheable(value = CacheNames.MEMORY_LISTS, key = "'user:' + #root.target.currentUser() + ':page:' + #pageable.pageNumber")
+    @Cacheable(
+            value = CacheNames.MEMORY_LISTS,
+            key = "'user:' + #root.target.currentUser() + ':p:' + #pageable.pageNumber + ':s:' + #pageable.pageSize + ':sort:' + #pageable.sort.toString()")
     public List<MemoryResponse> getActiveMemories(Pageable pageable) {
         String userId = currentUser();
-        log.debug("Fetching active memories for user: {}, page: {}", userId, pageable.getPageNumber());
-
-        return memoryRepository
+        return new ArrayList<>(memoryRepository
                 .findByUserIdAndArchivedFalse(userId, pageable)
-                .map(memoryMapper::toResponse).getContent();
+                .map(memoryMapper::toResponse)
+                .getContent());
+    }
+
+    public record CursorPage(
+            List<MemoryResponse> items,
+            String nextCursor,
+            boolean hasMore
+    ) {}
+
+    /**
+     * O(log N) Keyset / Cursor pagination — page 1 and page 100,000 execute in identical B-tree seek time
+     * with zero OFFSET discard scan and zero COUNT(*) full scan.
+     * Cursor format: "<epochMillis>:<id>"
+     */
+    @Transactional(readOnly = true)
+    public CursorPage getActiveMemoriesCursor(String cursor, int size, Long segmentId) {
+        return getActiveMemoriesCursor(cursor, size, segmentId, null, null);
+    }
+
+    @Transactional(readOnly = true)
+    public CursorPage getActiveMemoriesCursor(String cursor, int size, Long segmentId, String tag, Integer minImportance) {
+        String userId = currentUser();
+        if (segmentId != null) {
+            brainService.validateSegmentOwnership(userId, segmentId);
+        }
+        int safeSize = Math.max(1, Math.min(size, 100));
+        int fetchLimit = safeSize + 1;
+
+        java.time.Instant afterTime = null;
+        Long afterId = null;
+        if (cursor != null && !cursor.isBlank()) {
+            String[] parts = cursor.trim().split(":");
+            if (parts.length != 2) {
+                throw new IllegalArgumentException("Invalid cursor format");
+            }
+            try {
+                long epochMicros = Long.parseLong(parts[0]);
+                long secs = Math.floorDiv(epochMicros, 1_000_000L);
+                long nanos = Math.floorMod(epochMicros, 1_000_000L) * 1_000L;
+                afterTime = java.time.Instant.ofEpochSecond(secs, nanos);
+                afterId = Long.parseLong(parts[1]);
+                if (afterTime.isAfter(java.time.Instant.parse("3000-01-01T00:00:00Z"))
+                        || afterTime.isBefore(java.time.Instant.parse("1970-01-01T00:00:00Z"))) {
+                    throw new IllegalArgumentException("Invalid cursor timestamp range");
+                }
+            } catch (NumberFormatException | java.time.DateTimeException | ArithmeticException e) {
+                throw new IllegalArgumentException("Invalid cursor format");
+            }
+        }
+
+        List<Object> params = new ArrayList<>();
+        StringBuilder sql = new StringBuilder(
+                "SELECT m.id FROM memories m WHERE m.user_id = ? AND m.archived = FALSE ");
+        params.add(userId);
+
+        if (segmentId != null) {
+            sql.append("AND m.segment_id = ? ");
+            params.add(segmentId);
+        }
+        if (minImportance != null && minImportance > 0) {
+            sql.append("AND m.importance_score >= ? ");
+            params.add(Math.min(10, minImportance));
+        }
+        if (tag != null && !tag.isBlank()) {
+            String normTag = tag.trim().toLowerCase(Locale.ROOT).replaceAll("^#+", "");
+            if (!normTag.isEmpty()) {
+                sql.append("AND EXISTS (SELECT 1 FROM memory_topics mt JOIN topics t ON t.id = mt.topic_id " +
+                        "WHERE mt.memory_id = m.id AND t.user_id = ? AND LOWER(t.name) = ?) ");
+                params.add(userId);
+                params.add(normTag);
+            }
+        }
+        if (afterTime != null && afterId != null) {
+            sql.append("AND (m.created_at, m.id) < (?, ?) ");
+            params.add(java.sql.Timestamp.from(afterTime));
+            params.add(afterId);
+        }
+        sql.append("ORDER BY m.created_at DESC, m.id DESC LIMIT ?");
+        params.add(fetchLimit);
+
+        List<Long> ids = jdbcTemplate.queryForList(sql.toString(), Long.class, params.toArray());
+        boolean hasMore = ids.size() > safeSize;
+        if (hasMore) {
+            ids = ids.subList(0, safeSize);
+        }
+        if (ids.isEmpty()) {
+            return new CursorPage(List.of(), null, false);
+        }
+
+        Map<Long, Memory> byId = new HashMap<>();
+        for (Memory m : memoryRepository.findAllById(ids)) {
+            byId.put(m.getId(), m);
+        }
+        List<MemoryResponse> items = new ArrayList<>(ids.size());
+        Memory last = null;
+        for (Long id : ids) {
+            Memory m = byId.get(id);
+            if (m != null) {
+                items.add(memoryMapper.toResponse(m));
+                last = m;
+            }
+        }
+        String nextCursor = null;
+        if (hasMore && last != null && last.getCreatedAt() != null) {
+            long micros = last.getCreatedAt().getEpochSecond() * 1_000_000L
+                    + last.getCreatedAt().getNano() / 1_000L;
+            nextCursor = micros + ":" + last.getId();
+        }
+        return new CursorPage(items, nextCursor, hasMore);
+    }
+
+    @Transactional(readOnly = true)
+    public List<MemoryResponse> getActiveMemories(Pageable pageable, Long segmentId) {
+        if (segmentId == null) {
+            return getActiveMemories(pageable);
+        }
+        String userId = currentUser();
+        brainService.validateSegmentOwnership(userId, segmentId);
+        return memoryRepository
+                .findByUserIdAndSegmentIdAndArchivedFalse(userId, segmentId, pageable)
+                .map(memoryMapper::toResponse)
+                .getContent();
     }
 
     @Transactional
-    @Caching(evict = {
-            @CacheEvict(value = CacheNames.MEMORIES, key = "#id"),
-            @CacheEvict(value = CacheNames.MEMORY_LISTS, allEntries = true),
-            @CacheEvict(value = CacheNames.SEARCH, allEntries = true),
-            @CacheEvict(value = CacheNames.GRAPH, allEntries = true)
-    })
     public MemoryResponse updateMemory(Long id, UpdateMemoryRequest request) {
         String userId = currentUser();
-        log.info("Updating memory id: {} for user: {}", id, userId);
         Memory memory = loadAndAuthorize(id);
 
         if (memory.isArchived()) {
-            log.warn("Attempted to update archived memory id: {}", id);
             throw new InvalidMemoryStateException("Archived memory cannot be modified");
         }
 
-        // Track which fields are being updated
         Set<String> updatedFields = new HashSet<>();
+        boolean textChanged = false;
 
         if (request.getTitle() != null) {
-            memory.setTitle(request.getTitle());
+            memory.setTitle(request.getTitle().trim());
             updatedFields.add("title");
+            textChanged = true;
         }
         if (request.getContent() != null) {
             memory.setContent(request.getContent());
             updatedFields.add("content");
+            textChanged = true;
         }
         if (request.getImportanceScore() != null) {
             memory.setImportanceScore(request.getImportanceScore());
             updatedFields.add("importanceScore");
         }
+        Map<String, Object> mergedContext = memory.getContext() != null
+                ? new LinkedHashMap<>(memory.getContext())
+                : new LinkedHashMap<>();
+        boolean contextModified = false;
+
         if (request.getContext() != null) {
-            memory.setContext(request.getContext());
+            // Preserve server-managed attachments unless explicitly provided
+            Object existingAttachments = mergedContext.get("attachments");
+            mergedContext.putAll(request.getContext());
+            if (!request.getContext().containsKey("attachments") && existingAttachments != null) {
+                mergedContext.put("attachments", existingAttachments);
+            }
+            contextModified = true;
+        }
+        if (textChanged) {
+            Map<String, Object> keywords = keywordExtractionService.extractContextMetadata(
+                    memory.getTitle(), memory.getContent());
+            if (keywords != null) {
+                mergedContext.putAll(keywords);
+                contextModified = true;
+            }
+        }
+        if (contextModified) {
+            memory.setContext(mergedContext);
             updatedFields.add("context");
+        }
+        if (request.getTags() != null) {
+            memory.getTopics().clear();
+            memory.getTopics().addAll(resolveTopics(userId, request.getTags()));
+            updatedFields.add("tags");
+        }
+        if (Boolean.TRUE.equals(request.getClearSegment())) {
+            memory.setSegmentId(null);
+            updatedFields.add("segmentId");
+        } else if (request.getSegmentId() != null) {
+            brainService.validateSegmentOwnership(userId, request.getSegmentId());
+            memory.setSegmentId(request.getSegmentId());
+            updatedFields.add("segmentId");
+        }
+
+        if (textChanged || request.getImportanceScore() != null) {
+            var salience = com.memory.context.engine.domain.cognition.SalienceClassifier.classify(
+                    memory.getTitle(), memory.getContent(), memory.getImportanceScore());
+            memory.setSalienceType(salience.type().name());
+            memory.setSalienceWeight(salience.weight());
         }
 
         Memory saved = memoryRepository.save(memory);
-        log.debug("Memory id: {} updated successfully", id);
 
-        // Publish domain event
         eventPublisher.publishEvent(new MemoryUpdatedEvent(id, userId, updatedFields));
 
+        evictUserCaches(userId, id);
         return memoryMapper.toResponse(saved);
     }
 
-    // ==================================================
-    // ARCHIVE
-    // ==================================================
-
     @Transactional
-    @Caching(evict = {
-            @CacheEvict(value = CacheNames.MEMORIES, key = "#id"),
-            @CacheEvict(value = CacheNames.MEMORY_LISTS, allEntries = true),
-            @CacheEvict(value = CacheNames.SEARCH, allEntries = true),
-            @CacheEvict(value = CacheNames.GRAPH, allEntries = true)
-    })
     public void archiveMemory(Long id) {
         String userId = currentUser();
-        log.info("Archiving memory id: {} for user: {}", id, userId);
         Memory memory = loadAndAuthorize(id);
 
         if (memory.isArchived()) {
-            log.debug("Memory id: {} already archived, skipping", id);
-            return; // idempotent
+            return;
         }
 
         memory.setArchived(true);
         memoryRepository.save(memory);
-        log.debug("Memory id: {} archived successfully", id);
 
-        // Publish domain event
         eventPublisher.publishEvent(new MemoryArchivedEvent(id, userId));
+
+        evictUserCaches(userId, id);
+    }
+
+    @Transactional
+    public void cleanupUserData(String userId) {
+        log.info("Cleaning up all data for user={}", userId);
+
+        // Zero-heap DB-side deletes so account deletion never OOMs even at 100k+ memories/user
+        jdbcTemplate.update(
+                "DELETE FROM memory_relationships WHERE source_memory_id IN (SELECT id FROM memories WHERE user_id = ?) " +
+                        "OR target_memory_id IN (SELECT id FROM memories WHERE user_id = ?)",
+                userId, userId);
+        jdbcTemplate.update(
+                "DELETE FROM memory_outcomes WHERE memory_id IN (SELECT id FROM memories WHERE user_id = ?)",
+                userId);
+        jdbcTemplate.update(
+                "DELETE FROM memory_topics WHERE memory_id IN (SELECT id FROM memories WHERE user_id = ?)",
+                userId);
+
+        List<String> r2Keys = mediaRepository.findR2ObjectKeysByUserId(userId);
+        mediaRepository.deleteByUserId(userId);
+        mediaRepository.flush();
+        memoryRepository.deleteByUserId(userId);
+        memoryRepository.flush();
+        // Delete encrypted LLM keys, brain models, segments, state, and crypto-shred the user's master key
+        llmConnectionService.cleanupUserData(userId);
+        brainService.cleanupUserBrainData(userId);
+        jdbcTemplate.update("DELETE FROM outbox_events WHERE user_id = ?", userId);
+        topicRepository.deleteByUserId(userId);
+        auditRepository.deleteByUserId(userId);
+
+        if (!r2Keys.isEmpty()) {
+            if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+                org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                        new org.springframework.transaction.support.TransactionSynchronization() {
+                            @Override
+                            public void afterCommit() {
+                                mediaObjectStorageService.deleteObjectsQuietly(r2Keys);
+                            }
+                        });
+            } else {
+                mediaObjectStorageService.deleteObjectsQuietly(r2Keys);
+            }
+        }
+
+        evictUserCaches(userId, null);
+    }
+
+    private Set<Topic> resolveTopics(String userId, List<String> rawTags) {
+        Set<Topic> topics = new HashSet<>();
+        if (rawTags == null || rawTags.isEmpty()) {
+            return topics;
+        }
+
+        Set<String> normalizedNames = new LinkedHashSet<>();
+        for (String raw : rawTags) {
+            if (raw == null || raw.isBlank()) {
+                continue;
+            }
+            for (String piece : raw.split(",")) {
+                String normalized = piece.trim().toLowerCase(Locale.ROOT).replaceAll("^#+", "");
+                if (normalized.isEmpty()) {
+                    continue;
+                }
+                if (normalized.length() > 60) {
+                    normalized = normalized.substring(0, 60);
+                }
+                normalizedNames.add(normalized);
+            }
+        }
+        if (normalizedNames.isEmpty()) {
+            return topics;
+        }
+
+        List<String> namesList = new ArrayList<>(normalizedNames);
+        jdbcTemplate.batchUpdate(
+                "INSERT INTO topics (user_id, name, created_at) VALUES (?, ?, NOW()) ON CONFLICT (user_id, name) DO NOTHING",
+                namesList,
+                namesList.size(),
+                (ps, name) -> {
+                    ps.setString(1, userId);
+                    ps.setString(2, name);
+                });
+
+        String placeholders = namesList.stream().map(n -> "?").collect(java.util.stream.Collectors.joining(","));
+        List<Object> params = new ArrayList<>(namesList.size() + 1);
+        params.add(userId);
+        params.addAll(namesList);
+        List<Long> topicIds = jdbcTemplate.queryForList(
+                "SELECT id FROM topics WHERE user_id = ? AND name IN (" + placeholders + ")",
+                Long.class,
+                params.toArray());
+        if (!topicIds.isEmpty()) {
+            topics.addAll(topicRepository.findAllById(topicIds));
+        }
+        return topics;
+    }
+
+    private void evictUserCaches(String userId, Long memoryId) {
+        userCacheEvictor.evictAllForUser(userId, memoryId);
     }
 
     private Memory loadAndAuthorize(Long memoryId) {
         Memory memory = memoryRepository.findById(memoryId)
-                .orElseThrow(() -> {
-                    log.warn("Memory not found: {}", memoryId);
-                    return new ResourceNotFoundException("Memory not found");
-                });
+                .orElseThrow(() -> new ResourceNotFoundException("Memory not found"));
 
         String userId = currentUser();
         if (!memory.getUserId().equals(userId)) {
-            log.warn("Access denied: user {} attempted to access memory {} owned by {}",
-                    userId, memoryId, memory.getUserId());
             throw new AccessDeniedException("You do not have access to this memory");
         }
-
         return memory;
     }
 
     public String currentUser() {
-        return SecurityContextHolder
-                .getContext()
-                .getAuthentication()
-                .getName();
-    }
-
-    /**
-     * Cleans up all user-related data (memories, relationships, audit logs) and
-     * evicts relevant caches.
-     */
-    @Transactional
-    @Caching(evict = {
-            @CacheEvict(value = CacheNames.MEMORIES, allEntries = true),
-            @CacheEvict(value = CacheNames.MEMORY_LISTS, allEntries = true),
-            @CacheEvict(value = CacheNames.SEARCH, allEntries = true),
-            @CacheEvict(value = CacheNames.GRAPH, allEntries = true)
-    })
-    public void cleanupUserData(String userId) {
-        log.info("Cleaning up data for user: {}", userId);
-
-        // 1. Find all memories for this user to identify relationships
-        List<Memory> memories = memoryRepository.findAllByUserId(userId);
-        if (!memories.isEmpty()) {
-            List<Long> memoryIds = memories.stream()
-                    .map(Memory::getId)
-                    .collect(java.util.stream.Collectors.toList());
-            log.debug("Deleting relationships for {} memories", memoryIds.size());
-            relationshipRepository.deleteAllByMemoryIds(memoryIds);
-        }
-
-        // 2. Clear memories
-        log.debug("Deleting memories for user: {}", userId);
-        memoryRepository.deleteByUserId(userId);
-
-        // 3. Clear audit logs
-        log.debug("Deleting audit logs for user: {}", userId);
-        auditRepository.deleteByUserId(userId);
-
-        log.info("Successfully cleaned up all data for user: {}", userId);
+        return SecurityContextHolder.getContext().getAuthentication().getName();
     }
 }

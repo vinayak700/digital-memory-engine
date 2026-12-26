@@ -19,7 +19,7 @@ import lombok.NoArgsConstructor;
 public class AskRequest {
 
     @NotBlank(message = "Question is required")
-    @Size(min = 3, max = 500, message = "Question must be 3-500 characters")
+    @Size(min = 1, max = 6000, message = "Question must be 1-6000 characters")
     private String question;
 
     /**
@@ -35,4 +35,27 @@ public class AskRequest {
     @Builder.Default
     @JsonSetter(nulls = Nulls.SKIP)
     private Integer maxSources = 5;
+
+    /**
+     * Optional Mirror Mode persona: STANDARD | MIRROR_CURRENT | MIRROR_OPTIMAL | MIRROR_CRITIC
+     */
+    @Builder.Default
+    @JsonSetter(nulls = Nulls.SKIP)
+    private String personaMode = "STANDARD";
+
+    /**
+     * Optional Cognitive Room segment scope for brain model prompt injection.
+     */
+    private Long segmentId;
+
+    /**
+     * Optional recent conversation turns (working memory) for multi-turn follow-up recall.
+     */
+    @jakarta.validation.Valid
+    @Size(max = 8, message = "History cannot exceed 8 turns")
+    private java.util.List<HistoryTurn> recentHistory;
+
+    public record HistoryTurn(
+            @NotBlank @Size(max = 16) String role,
+            @NotBlank @Size(max = 1500) String content) {}
 }

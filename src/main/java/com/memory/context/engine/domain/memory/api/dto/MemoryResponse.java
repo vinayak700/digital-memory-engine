@@ -24,4 +24,8 @@ public class MemoryResponse {
     private boolean archived;
     private OffsetDateTime createdAt;
     private OffsetDateTime updatedAt;
+    private java.util.List<String> tags;
+    private Long segmentId;
+    private OffsetDateTime validFrom;
+    private OffsetDateTime validUntil;
 }

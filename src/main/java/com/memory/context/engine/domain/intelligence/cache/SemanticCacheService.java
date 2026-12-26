@@ -6,7 +6,11 @@ import com.memory.context.engine.domain.intelligence.KeywordExtractionService;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.redis.core.Cursor;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.core.ScanOptions;
+import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
@@ -15,12 +19,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
- * Semantic Cache Service with high-performance optimizations.
- * 
- * Performance optimizations:
- * 1. Caffeine L1 in-memory cache (sub-millisecond lookups)
- * 2. Batch Redis multiGet (single network round-trip)
- * 3. Jaccard similarity for semantic matching
+ * Strictly user-scoped Semantic Cache Service with:
+ * 1. Caffeine L1 in-memory cache (sub-millisecond hits)
+ * 2. User-namespaced Redis L2 inverted index (prevents cross-user data leaks)
+ * 3. Pipelined batch Redis writes to minimize Upstash TLS round trips
  */
 @Slf4j
 @Service
@@ -29,10 +31,9 @@ public class SemanticCacheService {
     private final KeywordExtractionService keywordExtractionService;
     private final RedisTemplate<String, Object> redisTemplate;
 
-    // L1 in-memory cache for hot entries (Caffeine)
     private Cache<String, SemanticCacheEntry> l1Cache;
 
-    @Value("${semantic.cache.similarity-threshold:0.70}")
+    @Value("${semantic.cache.similarity-threshold:0.75}")
     private double similarityThreshold;
 
     @Value("${semantic.cache.enabled:true}")
@@ -44,12 +45,10 @@ public class SemanticCacheService {
     @Value("${semantic.cache.l1-max-size:1000}")
     private int l1MaxSize;
 
-    // Cache namespace prefixes
-    private static final String CACHE_INDEX_KEY = "semantic:index";
+    private static final String CACHE_INDEX_PREFIX = "semantic:index:";
     private static final String CACHE_ENTRY_PREFIX = "semantic:entry:";
     private static final String CACHE_INVERTED_INDEX_PREFIX = "semantic:inverted:";
 
-    // Common stop words for question normalization
     private static final Set<String> QUESTION_STOP_WORDS = Set.of(
             "did", "do", "does", "what", "when", "where", "which", "who", "why", "how",
             "is", "are", "was", "were", "will", "would", "could", "should", "can", "may",
@@ -59,7 +58,6 @@ public class SemanticCacheService {
             "related", "about", "regarding", "concerning", "to", "for", "with", "from",
             "a", "an", "the", "and", "or", "but", "have", "has", "had", "any", "some", "in");
 
-    // Tech terms that are short but important
     private static final Set<String> SHORT_TECH_TERMS = Set.of("go", "ai", "ml", "db", "sql", "io", "git", "aws",
             "gcp");
 
@@ -71,25 +69,21 @@ public class SemanticCacheService {
 
     @PostConstruct
     public void init() {
-        // Initialize Caffeine L1 cache
         this.l1Cache = Caffeine.newBuilder()
                 .maximumSize(l1MaxSize)
                 .expireAfterWrite(ttlMinutes, TimeUnit.MINUTES)
                 .recordStats()
                 .build();
-        log.info("Initialized L1 Caffeine cache with maxSize={}, ttl={}min", l1MaxSize, ttlMinutes);
+        log.info("Initialized L1 Caffeine semantic cache with maxSize={}, ttl={}min", l1MaxSize, ttlMinutes);
     }
 
-    /**
-     * Normalize a question into a set of significant keywords.
-     */
     public Set<String> normalizeQuestion(String question) {
         if (question == null || question.isBlank()) {
             return Set.of();
         }
 
         String[] words = question.toLowerCase()
-                .replaceAll("[^a-zA-Z0-9+#.\\s]", " ") // Preserve +, #, . for C++, C#, .NET
+                .replaceAll("[^a-zA-Z0-9+#.\\s]", " ")
                 .split("\\s+");
 
         Set<String> keywords = Arrays.stream(words)
@@ -107,18 +101,16 @@ public class SemanticCacheService {
             keywords.removeAll(QUESTION_STOP_WORDS);
         }
 
-        log.debug("Normalized '{}' to keywords: {}", question, keywords);
         return keywords;
     }
 
-    /**
-     * Calculate Jaccard similarity between two keyword sets.
-     */
     public double calculateSimilarity(Set<String> set1, Set<String> set2) {
-        if (set1.isEmpty() && set2.isEmpty())
+        if (set1.isEmpty() && set2.isEmpty()) {
             return 1.0;
-        if (set1.isEmpty() || set2.isEmpty())
+        }
+        if (set1.isEmpty() || set2.isEmpty()) {
             return 0.0;
+        }
 
         Set<String> intersection = new HashSet<>(set1);
         intersection.retainAll(set2);
@@ -129,52 +121,38 @@ public class SemanticCacheService {
         return (double) intersection.size() / union.size();
     }
 
-    /**
-     * Look up a semantically similar cached answer.
-     * Optimized with Inverted Index (O(K)) and L1 cache.
-     */
-    public SemanticCacheResult lookup(String cacheName, String question) {
-        if (!cacheEnabled) {
+    public SemanticCacheResult lookup(String cacheName, String userId, String question) {
+        if (!cacheEnabled || userId == null || userId.isBlank()) {
             return SemanticCacheResult.miss();
         }
 
-        long startTime = System.currentTimeMillis();
         Set<String> queryKeywords = normalizeQuestion(question);
         if (queryKeywords.isEmpty()) {
             return SemanticCacheResult.miss();
         }
 
+        String ns = namespace(cacheName, userId);
+
         try {
-            // Step 1: Use Inverted Index to find candidate entry keys
-            // We construct the list of set keys to union:
-            // semantic:inverted:{cacheName}:{keyword}
             List<String> invertedIndexKeys = queryKeywords.stream()
-                    .map(kw -> CACHE_INVERTED_INDEX_PREFIX + cacheName + ":" + kw)
-                    .collect(Collectors.toList());
+                    .map(kw -> CACHE_INVERTED_INDEX_PREFIX + ns + ":" + kw)
+                    .toList();
 
-            if (invertedIndexKeys.isEmpty()) {
-                return SemanticCacheResult.miss();
-            }
-
-            // Union distinct parts to get all potentially relevant entry keys
             Set<Object> candidateKeyObjs = redisTemplate.opsForSet().union(invertedIndexKeys);
-
             if (candidateKeyObjs == null || candidateKeyObjs.isEmpty()) {
-                log.debug("No candidates found in inverted index for keywords: {}", queryKeywords);
                 return SemanticCacheResult.miss();
             }
 
             List<String> candidateKeys = candidateKeyObjs.stream()
                     .map(Object::toString)
-                    .collect(Collectors.toList());
+                    .filter(key -> key.startsWith(CACHE_ENTRY_PREFIX + ns + ":"))
+                    .limit(100)
+                    .toList();
 
-            // Limit candidates to avoid potential explosion (though unlikely with natural
-            // language)
-            if (candidateKeys.size() > 500) {
-                candidateKeys = candidateKeys.subList(0, 500);
+            if (candidateKeys.isEmpty()) {
+                return SemanticCacheResult.miss();
             }
 
-            // Step 2: Check L1 cache first, collect keys that need Redis lookup
             List<SemanticCacheEntry> entries = new ArrayList<>();
             List<String> keysToFetch = new ArrayList<>();
 
@@ -187,7 +165,6 @@ public class SemanticCacheService {
                 }
             }
 
-            // Step 3: Batch fetch missing entries from Redis
             if (!keysToFetch.isEmpty()) {
                 List<Object> redisResults = redisTemplate.opsForValue().multiGet(keysToFetch);
                 if (redisResults != null) {
@@ -196,20 +173,14 @@ public class SemanticCacheService {
                         String entryKey = keysToFetch.get(i);
                         if (result instanceof SemanticCacheEntry entry) {
                             entries.add(entry);
-                            // Populate L1 cache
                             l1Cache.put(entryKey, entry);
                         } else if (result == null) {
-                            // FIX: Lazy Cleanup for Inverted Index Drift
-                            // Entry is gone from main store (TTL expired), but still in inverted index.
-                            // We schedule it for removal from inverted index sets for THIS query's
-                            // keywords.
-                            cleanupStaleInvertedIndexEntriesAsync(cacheName, entryKey);
+                            cleanupStaleInvertedIndexEntriesAsync(ns, entryKey);
                         }
                     }
                 }
             }
 
-            // Step 4: Find best match using Jaccard similarity
             SemanticCacheEntry bestMatch = null;
             double bestSimilarity = 0.0;
 
@@ -221,30 +192,21 @@ public class SemanticCacheService {
                 }
             }
 
-            long elapsed = System.currentTimeMillis() - startTime;
-
             if (bestMatch != null && bestSimilarity >= similarityThreshold) {
-                log.info("Cache HIT in {}ms: similarity={} for '{}'",
-                        elapsed, String.format("%.2f", bestSimilarity), question);
+                log.debug("Semantic cache HIT (ns={}, similarity={})", ns, String.format("%.2f", bestSimilarity));
                 return SemanticCacheResult.hit(bestMatch.getCachedValue(), bestSimilarity,
                         bestMatch.getOriginalQuestion());
             }
 
-            log.debug("Cache MISS in {}ms: best similarity={} (searched {} candidates)",
-                    elapsed, String.format("%.2f", bestSimilarity), candidateKeys.size());
             return SemanticCacheResult.miss();
-
         } catch (Exception e) {
-            log.warn("Error during cache lookup: {}", e.getMessage());
+            log.warn("Semantic cache lookup error (ns={}): {}", ns, e.getMessage());
             return SemanticCacheResult.miss();
         }
     }
 
-    /**
-     * Store an entry in the semantic cache.
-     */
-    public void store(String cacheName, String question, String value, double relevanceScore) {
-        if (!cacheEnabled) {
+    public void store(String cacheName, String userId, String question, String value, double relevanceScore) {
+        if (!cacheEnabled || userId == null || userId.isBlank()) {
             return;
         }
 
@@ -253,118 +215,165 @@ public class SemanticCacheService {
             return;
         }
 
+        String ns = namespace(cacheName, userId);
+
         try {
             SemanticCacheEntry entry = new SemanticCacheEntry(question, keywords, value, relevanceScore);
-            // Construct a consistent key based on the sorted keywords to avoid duplicates
-            // for same intent
-            String entryKey = CACHE_ENTRY_PREFIX + cacheName + ":" +
+            String entryKey = CACHE_ENTRY_PREFIX + ns + ":" +
                     keywords.stream().sorted().collect(Collectors.joining("_"));
-            String indexKey = CACHE_INDEX_KEY + ":" + cacheName;
-
+            String indexKey = CACHE_INDEX_PREFIX + ns;
             Duration ttl = Duration.ofMinutes(ttlMinutes);
 
-            // 1. Store the actual entry
-            redisTemplate.opsForValue().set(entryKey, entry, ttl);
+            // Single Redis pipeline batch collapses ~15 sequential Upstash TLS round trips into 1
+            long ttlSeconds = ttl.toSeconds();
+            redisTemplate.executePipelined((RedisCallback<Object>) connection -> {
+                byte[] idxKeyBytes = indexKey.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                @SuppressWarnings("unchecked")
+                var valSerializer = (org.springframework.data.redis.serializer.RedisSerializer<Object>) redisTemplate.getValueSerializer();
+                byte[] entryKeyBytes = entryKey.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                byte[] entryValBytes = valSerializer.serialize(entry);
+                byte[] entryRefBytes = valSerializer.serialize(entryKey);
 
-            // 2. Add to global index (kept for admin/cleanup mostly)
-            redisTemplate.opsForSet().add(indexKey, entryKey);
-            redisTemplate.expire(indexKey, ttl); // Refresh TTL on the index itself
+                if (entryValBytes != null) {
+                    connection.stringCommands().setEx(entryKeyBytes, ttlSeconds, entryValBytes);
+                }
+                if (entryRefBytes != null) {
+                    connection.setCommands().sAdd(idxKeyBytes, entryRefBytes);
+                    connection.keyCommands().expire(idxKeyBytes, ttlSeconds);
+                    for (String keyword : keywords) {
+                        byte[] invKeyBytes = (CACHE_INVERTED_INDEX_PREFIX + ns + ":" + keyword)
+                                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        connection.setCommands().sAdd(invKeyBytes, entryRefBytes);
+                        connection.keyCommands().expire(invKeyBytes, ttlSeconds);
+                    }
+                }
+                return null;
+            });
 
-            // 3. Update Inverted Indices for EACH keyword
-            for (String keyword : keywords) {
-                String invertedKey = CACHE_INVERTED_INDEX_PREFIX + cacheName + ":" + keyword;
-                redisTemplate.opsForSet().add(invertedKey, entryKey);
-                // Set TTL on the inverted index key as well (slide it forward)
-                redisTemplate.expire(invertedKey, ttl);
-            }
-
-            // 4. Also store in L1 cache
             l1Cache.put(entryKey, entry);
-
-            log.info("Stored in cache '{}': keywords={}", cacheName, keywords);
         } catch (Exception e) {
-            log.warn("Error storing in cache: {}", e.getMessage());
+            log.warn("Semantic cache store error (ns={}): {}", ns, e.getMessage());
         }
     }
 
-    /**
-     * Clear all entries from a cache namespace.
-     */
-    public void clearCache(String cacheName) {
-        String indexKey = CACHE_INDEX_KEY + ":" + cacheName;
+    public void clearUserCache(String cacheName, String userId) {
+        if (userId == null || userId.isBlank()) {
+            return;
+        }
+        String ns = namespace(cacheName, userId);
+        String indexKey = CACHE_INDEX_PREFIX + ns;
+
+        // Always clear L1 entries for this user
+        String entryPrefix = CACHE_ENTRY_PREFIX + ns + ":";
+        l1Cache.asMap().keySet().removeIf(k -> k.startsWith(entryPrefix));
+
         try {
             Set<Object> entryKeys = redisTemplate.opsForSet().members(indexKey);
-            if (entryKeys != null) {
-                for (Object key : entryKeys) {
-                    String keyStr = key.toString();
-                    redisTemplate.delete(keyStr);
-                    l1Cache.invalidate(keyStr);
-                }
+            if (entryKeys != null && !entryKeys.isEmpty()) {
+                List<String> keysToDelete = entryKeys.stream().map(Object::toString).toList();
+                redisTemplate.delete(keysToDelete);
             }
             redisTemplate.delete(indexKey);
 
-            // Also attempt to clean up inverted indexes using keys scanning (admin op)
-            // Note: In a massive production cluster, we might rely on TTLs instead
-            // FIX: Safer bulk delete using SCAN instead of KEYS
-            try {
-                Set<String> invertedKeys = scanKeys(CACHE_INVERTED_INDEX_PREFIX + cacheName + ":*");
-                if (invertedKeys != null && !invertedKeys.isEmpty()) {
-                    redisTemplate.delete(invertedKeys);
-                }
-            } catch (Exception e) {
-                log.warn("Could not bulk delete inverted keys, relying on TTL: {}", e.getMessage());
+            Set<String> invertedKeys = scanKeys(CACHE_INVERTED_INDEX_PREFIX + ns + ":*");
+            if (!invertedKeys.isEmpty()) {
+                redisTemplate.delete(invertedKeys);
             }
-
-            log.info("Cleared cache '{}'", cacheName);
-
         } catch (Exception e) {
-            log.warn("Error clearing cache: {}", e.getMessage());
+            log.warn("Error clearing semantic cache (ns={}): {}", ns, e.getMessage());
         }
     }
 
+    public void clearUserNamespacesByPrefixL1Only(String cacheName, String userId) {
+        if (userId == null || userId.isBlank()) {
+            return;
+        }
+        String basePrefix = cacheName + ":" + userId;
+        String entryExactPrefix = CACHE_ENTRY_PREFIX + basePrefix + ":";
+        String entrySuffixPrefix = CACHE_ENTRY_PREFIX + basePrefix + "|";
+        l1Cache.asMap().keySet().removeIf(
+                k -> k.startsWith(entryExactPrefix) || k.startsWith(entrySuffixPrefix));
+    }
+
     /**
-     * Remove a stale entry from inverted indices.
+     * Clears ALL namespaces belonging to a userId (exact base userId plus any |mode:* or |llm:* suffixes)
+     * across both L1 Caffeine and L2 Redis. Eliminates stale BYOK cached answers.
      */
-    private void cleanupStaleInvertedIndexEntriesAsync(String cacheName, String entryKey) {
-        log.debug("Cleaning up stale entry {} from inverted index for cache '{}'", entryKey, cacheName);
-        // The entry key format is: semantic:entry:{cacheName}:{keyword1}_{keyword2}_...
-        String prefix = CACHE_ENTRY_PREFIX + cacheName + ":";
-        if (entryKey.startsWith(prefix)) {
-            String keywordsPart = entryKey.substring(prefix.length());
-            String[] keywordsArray = keywordsPart.split("_");
-            for (String kw : keywordsArray) {
-                String invertedKey = CACHE_INVERTED_INDEX_PREFIX + cacheName + ":" + kw;
-                redisTemplate.opsForSet().remove(invertedKey, entryKey);
+    public void clearUserNamespacesByPrefix(String cacheName, String userId) {
+        if (userId == null || userId.isBlank()) {
+            return;
+        }
+        clearUserNamespacesByPrefixL1Only(cacheName, userId);
+        String basePrefix = cacheName + ":" + userId;
+
+        try {
+            String escaped = escapeGlob(basePrefix);
+            Set<String> keys = new HashSet<>();
+            keys.addAll(scanKeys(CACHE_INDEX_PREFIX + escaped));
+            keys.addAll(scanKeys(CACHE_INDEX_PREFIX + escaped + "|*"));
+            keys.addAll(scanKeys(CACHE_ENTRY_PREFIX + escaped + ":*"));
+            keys.addAll(scanKeys(CACHE_ENTRY_PREFIX + escaped + "|*"));
+            keys.addAll(scanKeys(CACHE_INVERTED_INDEX_PREFIX + escaped + ":*"));
+            keys.addAll(scanKeys(CACHE_INVERTED_INDEX_PREFIX + escaped + "|*"));
+            if (!keys.isEmpty()) {
+                redisTemplate.delete(keys);
             }
+        } catch (Exception e) {
+            log.warn("Error clearing semantic cache prefix (cache={}, user={}): {}", cacheName, userId, e.getMessage());
         }
     }
 
-    /**
-     * Safely scan for keys matching a pattern.
-     */
+    @Async
+    public void cleanupStaleInvertedIndexEntriesAsync(String namespace, String entryKey) {
+        try {
+            String prefix = CACHE_ENTRY_PREFIX + namespace + ":";
+            if (entryKey.startsWith(prefix)) {
+                String keywordsPart = entryKey.substring(prefix.length());
+                for (String kw : keywordsPart.split("_")) {
+                    String invertedKey = CACHE_INVERTED_INDEX_PREFIX + namespace + ":" + kw;
+                    redisTemplate.opsForSet().remove(invertedKey, entryKey);
+                }
+            }
+        } catch (Exception e) {
+            log.debug("Failed async cleanup of stale cache entry {}: {}", entryKey, e.getMessage());
+        }
+    }
+
+    private String namespace(String cacheName, String userId) {
+        return cacheName + ":" + userId;
+    }
+
+    private static String escapeGlob(String input) {
+        StringBuilder sb = new StringBuilder(input.length());
+        for (int i = 0; i < input.length(); i++) {
+            char c = input.charAt(i);
+            if (c == '\\' || c == '*' || c == '?' || c == '[' || c == ']') {
+                sb.append('\\');
+            }
+            sb.append(c);
+        }
+        return sb.toString();
+    }
+
     private Set<String> scanKeys(String pattern) {
         Set<String> keys = new HashSet<>();
-        redisTemplate.execute((org.springframework.data.redis.connection.RedisConnection connection) -> {
-            try (org.springframework.data.redis.core.Cursor<byte[]> cursor = connection.keyCommands().scan(
-                    org.springframework.data.redis.core.ScanOptions.scanOptions().match(pattern).count(100).build())) {
+        redisTemplate.execute((RedisCallback<Void>) connection -> {
+            try (Cursor<byte[]> cursor = connection.keyCommands().scan(
+                    ScanOptions.scanOptions().match(pattern).count(100).build())) {
                 while (cursor.hasNext()) {
-                    keys.add(new String(cursor.next()));
+                    keys.add(new String(cursor.next(), java.nio.charset.StandardCharsets.UTF_8));
                 }
             } catch (Exception e) {
-                log.error("Error scanning keys: {}", e.getMessage());
+                log.warn("Error scanning cache keys: {}", e.getMessage());
             }
             return null;
         });
         return keys;
     }
 
-    /**
-     * Get cache statistics for monitoring.
-     */
-    public Map<String, Object> getStats(String cacheName) {
-        String indexKey = CACHE_INDEX_KEY + ":" + cacheName;
+    public Map<String, Object> getStats(String cacheName, String userId) {
+        String indexKey = CACHE_INDEX_PREFIX + namespace(cacheName, userId);
         Map<String, Object> stats = new HashMap<>();
-
         try {
             Long redisSize = redisTemplate.opsForSet().size(indexKey);
             stats.put("redisEntryCount", redisSize != null ? redisSize : 0);
@@ -375,7 +384,6 @@ public class SemanticCacheService {
         } catch (Exception e) {
             stats.put("error", e.getMessage());
         }
-
         return stats;
     }
 }

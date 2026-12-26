@@ -6,12 +6,13 @@ import com.memory.context.engine.domain.intelligence.AskRequest;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 /**
- * Controller for the Intelligent Answer Engine.
- * Provides natural language Q&A interface over your memories.
+ * Controller for the Intelligent Answer Engine (standard JSON + SSE streaming).
  */
 @Slf4j
 @RestController
@@ -21,40 +22,26 @@ public class AskController {
 
     private final AnswerSynthesisEngine answerEngine;
 
-    /**
-     * Ask a question and get an intelligent answer synthesized from your memories.
-     * 
-     * Example:
-     * POST /api/v1/ask
-     * {"question": "What do I know about Java design patterns?"}
-     * 
-     * Response:
-     * {
-     * "question": "What do I know about Java design patterns?",
-     * "answer": "Based on your memories...",
-     * "confidence": 0.85,
-     * "sources": [...]
-     * }
-     */
     @PostMapping
     public ResponseEntity<AnswerResponse> ask(@Valid @RequestBody AskRequest request) {
-        log.info("Received question: {}", request.getQuestion());
-
-        AnswerResponse response = answerEngine.ask(request.getQuestion());
-
-        return ResponseEntity.ok(response);
+        log.debug("Received question (POST): {} mode={}", request.getQuestion(), request.getPersonaMode());
+        return ResponseEntity.ok(answerEngine.ask(
+                request.getQuestion(), request.getPersonaMode(), request.getSegmentId(), request.getRecentHistory()));
     }
 
-    /**
-     * Quick ask via GET (for convenience).
-     * Example: GET /api/v1/ask?q=What+are+my+priorities
-     */
+    @PostMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter askStream(@Valid @RequestBody AskRequest request) {
+        log.debug("Received streaming question: {} mode={}", request.getQuestion(), request.getPersonaMode());
+        return answerEngine.askStream(
+                request.getQuestion(), request.getPersonaMode(), request.getSegmentId(), request.getRecentHistory());
+    }
+
     @GetMapping
-    public ResponseEntity<AnswerResponse> askGet(@RequestParam("q") String question) {
-        log.info("Received question (GET): {}", question);
-
-        AnswerResponse response = answerEngine.ask(question);
-
-        return ResponseEntity.ok(response);
+    public ResponseEntity<AnswerResponse> askGet(
+            @RequestParam("q") String question,
+            @RequestParam(value = "mode", required = false, defaultValue = "STANDARD") String mode,
+            @RequestParam(value = "segmentId", required = false) Long segmentId) {
+        log.debug("Received question (GET): {} mode={}", question, mode);
+        return ResponseEntity.ok(answerEngine.ask(question, mode, segmentId));
     }
 }

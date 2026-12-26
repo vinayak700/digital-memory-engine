@@ -1,55 +1,44 @@
 package com.memory.context.engine.domain.memory.event;
 
-import com.memory.context.engine.infrastructure.kafka.MemoryEventProducer;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.memory.context.engine.infrastructure.outbox.OutboxEvent;
+import com.memory.context.engine.infrastructure.outbox.OutboxEventRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.event.TransactionPhase;
+import org.springframework.transaction.event.TransactionalEventListener;
 
 /**
- * Synchronous listener for memory domain events.
- * Logs events AND publishes to Kafka for async downstream processing.
+ * Persists memory domain events into the transactional outbox atomically before DB commit.
+ * Guarantees zero phantom events on rollback and zero Kafka/Redis write-path failures.
  */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class MemoryEventListener {
 
-    private final MemoryEventProducer kafkaProducer;
+    private final OutboxEventRepository outboxEventRepository;
+    private final ObjectMapper objectMapper;
 
-    @EventListener
-    public void handleMemoryCreated(MemoryCreatedEvent event) {
-        log.info("Memory created: id={}, userId={}, title={}, importance={}",
-                event.getMemoryId(),
-                event.getUserId(),
-                event.getTitle(),
-                event.getImportanceScore());
-
-        // Publish to Kafka for async processing
-        kafkaProducer.publishEvent(event);
-        kafkaProducer.publishAuditEvent(event);
-    }
-
-    @EventListener
-    public void handleMemoryUpdated(MemoryUpdatedEvent event) {
-        log.info("Memory updated: id={}, userId={}, fields={}",
-                event.getMemoryId(),
-                event.getUserId(),
-                event.getUpdatedFields());
-
-        // Publish to Kafka for async processing
-        kafkaProducer.publishEvent(event);
-        kafkaProducer.publishAuditEvent(event);
-    }
-
-    @EventListener
-    public void handleMemoryArchived(MemoryArchivedEvent event) {
-        log.info("Memory archived: id={}, userId={}",
-                event.getMemoryId(),
-                event.getUserId());
-
-        // Publish to Kafka for async processing
-        kafkaProducer.publishEvent(event);
-        kafkaProducer.publishAuditEvent(event);
+    @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT)
+    public void onMemoryDomainEvent(MemoryDomainEvent event) {
+        try {
+            String payload = objectMapper.writeValueAsString(event);
+            OutboxEvent outbox = OutboxEvent.builder()
+                    .aggregateType("MEMORY")
+                    .aggregateId(event.getMemoryId())
+                    .userId(event.getUserId())
+                    .eventType(event.getEventType())
+                    .payload(payload)
+                    .status(OutboxEvent.STATUS_PENDING)
+                    .build();
+            outboxEventRepository.save(outbox);
+            log.debug("Queued outbox event: type={}, memoryId={}", event.getEventType(), event.getMemoryId());
+        } catch (JsonProcessingException e) {
+            log.error("Failed to serialize domain event for outbox: type={}, memoryId={}",
+                    event.getEventType(), event.getMemoryId(), e);
+        }
     }
 }

@@ -28,6 +28,6 @@ public class SearchStrategyFactory {
     }
 
     public SearchStrategy getDefaultStrategy() {
-        return getStrategy("vector");
+        return getStrategy("hybrid");
     }
 }

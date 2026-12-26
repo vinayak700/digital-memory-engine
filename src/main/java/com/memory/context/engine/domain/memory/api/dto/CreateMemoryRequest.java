@@ -25,4 +25,10 @@ public class CreateMemoryRequest {
 
     // Flexible context payload
     private Map<String, Object> context;
+
+    // Optional topic/tag names
+    private java.util.List<String> tags;
+
+    // Optional Cognitive Room / Memory Segment id
+    private Long segmentId;
 }

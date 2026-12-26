@@ -30,4 +30,10 @@ public class UpdateMemoryRequest {
         private Integer importanceScore;
 
         private Map<String, Object> context;
+
+        private java.util.List<String> tags;
+
+        private Long segmentId;
+
+        private Boolean clearSegment;
 }

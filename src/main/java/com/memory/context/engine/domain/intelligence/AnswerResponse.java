@@ -16,28 +16,28 @@ import java.util.List;
 @AllArgsConstructor
 public class AnswerResponse {
 
-    /**
-     * The original question asked.
-     */
     private String question;
 
-    /**
-     * The synthesized answer from memories.
-     */
     private String answer;
 
-    /**
-     * Confidence score (0.0 to 1.0).
-     */
     private double confidence;
 
-    /**
-     * Sources used to generate the answer.
-     */
     private List<SourceReference> sources;
 
-    /**
-     * IDs of related memories found via graph expansion.
-     */
     private List<Long> relatedMemories;
+
+    private String cacheStatus;
+
+    private TimingBreakdown timings;
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class TimingBreakdown {
+        private long retrieveMs;
+        private long graphMs;
+        private long llmMs;
+        private long totalMs;
+    }
 }
