@@ -77,6 +77,42 @@ class CognitiveCoreTest {
         assertThat(router.route("what mistakes or blind spots am I repeating?")).isEqualTo(CognitiveRecallRouter.RecallIntent.CONTRADICTION);
         assertThat(router.route("should I double the DB pool before testing?")).isEqualTo(CognitiveRecallRouter.RecallIntent.DECISION_SIM);
         assertThat(router.route("show me the exact benchmark numbers and pool size")).isEqualTo(CognitiveRecallRouter.RecallIntent.EXACT_RECALL);
+        assertThat(router.route("how has my thinking changed from my earliest notes to my latest ones?")).isEqualTo(CognitiveRecallRouter.RecallIntent.TEMPORAL_EVOLUTION);
+        assertThat(router.route("am I making the same mistake in two different areas?")).isEqualTo(CognitiveRecallRouter.RecallIntent.CONTRADICTION);
+    }
+
+    @Test
+    void answerSanitizerStripsLeakedLabelsAndAbsenceGateCatchesMisses() {
+        String leaked = com.memory.context.engine.domain.intelligence.GeminiService.sanitizeAnswer(
+                "VERBATIM RECALL — Flash sale outage metrics:\n- **p99:** 4.8s");
+        assertThat(leaked).doesNotContain("VERBATIM RECALL");
+        assertThat(leaked).contains("4.8s");
+
+        String clean = com.memory.context.engine.domain.intelligence.GeminiService.sanitizeAnswer(
+                "Your perspective shifted away from vertical scaling.");
+        assertThat(clean).isEqualTo("Your perspective shifted away from vertical scaling.");
+
+        assertThat(com.memory.context.engine.domain.intelligence.AnswerSynthesisEngine.isAbsenceAnswer(
+                "Nothing really comes to mind for that in your notes yet.")).isTrue();
+        assertThat(com.memory.context.engine.domain.intelligence.AnswerSynthesisEngine.isAbsenceAnswer(
+                "Tokyo relocation is not in your notes.")).isTrue();
+        assertThat(com.memory.context.engine.domain.intelligence.AnswerSynthesisEngine.isAbsenceAnswer(
+                "Your flash sale p99 jumped to 4.8s due to pool starvation.")).isFalse();
+    }
+
+    @Test
+    void semanticCircuitPickerRoutesByVectorCosineSimilarity() {
+        var prototypes = Map.of(
+                CognitiveRecallRouter.RecallIntent.CONTRADICTION, new float[]{1f, 0f, 0f},
+                CognitiveRecallRouter.RecallIntent.TEMPORAL_EVOLUTION, new float[]{0f, 1f, 0f},
+                CognitiveRecallRouter.RecallIntent.EXACT_RECALL, new float[]{0f, 0f, 1f});
+
+        assertThat(CognitiveRecallRouter.pickSemanticCircuit(new float[]{0.92f, 0.2f, 0f}, prototypes, 0.56))
+                .isEqualTo(CognitiveRecallRouter.RecallIntent.CONTRADICTION);
+        assertThat(CognitiveRecallRouter.pickSemanticCircuit(new float[]{0.1f, 0.95f, 0f}, prototypes, 0.56))
+                .isEqualTo(CognitiveRecallRouter.RecallIntent.TEMPORAL_EVOLUTION);
+        assertThat(CognitiveRecallRouter.pickSemanticCircuit(new float[]{0.1f, 0.1f, 0.1f}, prototypes, 0.85))
+                .isNull();
     }
 
     @Test

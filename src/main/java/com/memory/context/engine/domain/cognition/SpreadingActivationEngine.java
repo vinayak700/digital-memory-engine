@@ -224,6 +224,12 @@ public class SpreadingActivationEngine {
                 case CAUSED_BY, MITIGATES, RESOLVES, SUPPORTS, CONTRADICTS -> 1.45;
                 default -> 0.9;
             };
+            case TEMPORAL_EVOLUTION -> switch (type) {
+                case SUPERSEDES -> 2.2;
+                case EXTENDS, RESOLVES -> 1.65;
+                case CONTRADICTS -> 1.5;
+                default -> 0.85;
+            };
             default -> 1.0;
         };
     }

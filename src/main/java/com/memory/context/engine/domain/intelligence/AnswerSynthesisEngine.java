@@ -49,6 +49,9 @@ public class AnswerSynthesisEngine {
     private final SearchStrategyFactory searchStrategyFactory;
     private final GeminiService geminiService;
     private final BrainConsolidationService brainService;
+    private final com.memory.context.engine.domain.cognition.BrainXRayService brainXRayService;
+    private final com.memory.context.engine.domain.search.service.EmbeddingService embeddingService;
+    private final AskThreadService askThreadService;
     private final CognitiveRecallRouter recallRouter;
     private final SpreadingActivationEngine spreadingActivationEngine;
     private final CognitiveDynamicsService cognitiveDynamicsService;
@@ -60,6 +63,9 @@ public class AnswerSynthesisEngine {
             SearchStrategyFactory searchStrategyFactory,
             GeminiService geminiService,
             BrainConsolidationService brainService,
+            com.memory.context.engine.domain.cognition.BrainXRayService brainXRayService,
+            com.memory.context.engine.domain.search.service.EmbeddingService embeddingService,
+            AskThreadService askThreadService,
             CognitiveRecallRouter recallRouter,
             SpreadingActivationEngine spreadingActivationEngine,
             CognitiveDynamicsService cognitiveDynamicsService,
@@ -69,6 +75,9 @@ public class AnswerSynthesisEngine {
         this.searchStrategyFactory = searchStrategyFactory;
         this.geminiService = geminiService;
         this.brainService = brainService;
+        this.brainXRayService = brainXRayService;
+        this.embeddingService = embeddingService;
+        this.askThreadService = askThreadService;
         this.recallRouter = recallRouter;
         this.spreadingActivationEngine = spreadingActivationEngine;
         this.cognitiveDynamicsService = cognitiveDynamicsService;
@@ -81,7 +90,7 @@ public class AnswerSynthesisEngine {
     }
 
     public AnswerResponse ask(String question, String personaMode, Long segmentId) {
-        return ask(question, personaMode, segmentId, null);
+        return ask(question, personaMode, segmentId, null, null);
     }
 
     public AnswerResponse ask(
@@ -89,17 +98,29 @@ public class AnswerSynthesisEngine {
             String personaMode,
             Long segmentId,
             List<AskRequest.HistoryTurn> recentHistory) {
+        return ask(question, personaMode, segmentId, recentHistory, null);
+    }
+
+    public AnswerResponse ask(
+            String question,
+            String personaMode,
+            Long segmentId,
+            List<AskRequest.HistoryTurn> recentHistory,
+            Long threadId) {
         String userId = getCurrentUser();
         long start = System.currentTimeMillis();
-        CognitiveRecallRouter.RecallIntent intent = recallRouter.route(question);
-        String retrievalQuery = buildRetrievalQuery(question, recentHistory);
+        List<AskRequest.HistoryTurn> effectiveHistory = resolveEffectiveHistory(userId, threadId, recentHistory);
+        CognitiveRecallRouter.RecallIntent intent = recallRouter.routeSemantic(question, embeddingService);
+        String retrievalQuery = buildRetrievalQuery(question, effectiveHistory);
 
         RetrievalContext ctx = retrieveContext(retrievalQuery, userId, intent, segmentId);
 
         if (ctx.directMemories.isEmpty()) {
+            String emptyReply = "Nothing really comes to mind for that in your notes yet.";
+            persistTurnSafe(userId, threadId, question, emptyReply, intent.name(), 0);
             return AnswerResponse.builder()
                     .question(question)
-                    .answer("Nothing really comes to mind for that in your notes yet.")
+                    .answer(emptyReply)
                     .sources(List.of())
                     .relatedMemories(List.of())
                     .confidence(0.0)
@@ -115,26 +136,38 @@ public class AnswerSynthesisEngine {
 
         String brainPromptBlock = brainService.getCompactPromptBlock(userId, personaMode, segmentId);
         String recallDirective = recallRouter.directiveFor(intent);
+        List<String> enrichedContexts = enrichWithStructuralSignals(userId, intent, ctx.promptContexts);
 
         long llmStart = System.currentTimeMillis();
         GeminiService.AnswerGenerationResult generated = geminiService.generateAnswer(
-                userId, question, ctx.promptContexts, personaMode, brainPromptBlock, recallDirective, recentHistory, segmentId);
+                userId, question, enrichedContexts, personaMode, brainPromptBlock, recallDirective, effectiveHistory, segmentId);
         long llmMs = System.currentTimeMillis() - llmStart;
         long totalMs = System.currentTimeMillis() - start;
 
-        // Async off-path ACT-R / FSRS + Hebbian plasticity reinforcement
-        cognitiveDynamicsService.recordRecallAndReinforceAsync(userId, ctx.recalledIds, ctx.activeEdgeIds);
+        String cleanAnswer = GeminiService.sanitizeAnswer(generated.answer());
+        boolean absence = isAbsenceAnswer(cleanAnswer);
 
-        log.info("ASK user={} intent={} mode={} cache={} retrieveMs={} pprMs={} llmMs={} totalMs={} sources={} related={} hebbianEdges={}",
-                userId, intent, personaMode, generated.cacheStatus(), ctx.retrieveMs, ctx.graphMs, llmMs, totalMs,
-                ctx.sources.size(), ctx.relatedIds.size(), ctx.activeEdgeIds.size());
+        List<SourceReference> finalSources = absence ? List.of() : ctx.sources;
+        List<Long> finalRelated = absence ? List.of() : ctx.relatedIds;
+        double finalConfidence = absence ? 0.0 : calculateConfidence(ctx.directMemories);
+
+        persistTurnSafe(userId, threadId, question, cleanAnswer, intent.name(), finalSources.size());
+
+        // Only reinforce ACT-R / FSRS / Hebbian edges on real recall hits — NEVER on absence misses!
+        if (!absence) {
+            cognitiveDynamicsService.recordRecallAndReinforceAsync(userId, ctx.recalledIds, ctx.activeEdgeIds);
+        }
+
+        log.info("ASK user={} intent={} mode={} cache={} absence={} threadId={} retrieveMs={} pprMs={} llmMs={} totalMs={} sources={} related={} hebbianEdges={}",
+                userId, intent, personaMode, generated.cacheStatus(), absence, threadId, ctx.retrieveMs, ctx.graphMs, llmMs, totalMs,
+                finalSources.size(), finalRelated.size(), absence ? 0 : ctx.activeEdgeIds.size());
 
         return AnswerResponse.builder()
                 .question(question)
-                .answer(generated.answer())
-                .sources(ctx.sources)
-                .relatedMemories(ctx.relatedIds)
-                .confidence(calculateConfidence(ctx.directMemories))
+                .answer(cleanAnswer)
+                .sources(finalSources)
+                .relatedMemories(finalRelated)
+                .confidence(finalConfidence)
                 .cacheStatus(generated.cacheStatus())
                 .timings(AnswerResponse.TimingBreakdown.builder()
                         .retrieveMs(ctx.retrieveMs)
@@ -158,6 +191,15 @@ public class AnswerSynthesisEngine {
             String personaMode,
             Long segmentId,
             List<AskRequest.HistoryTurn> recentHistory) {
+        return askStream(question, personaMode, segmentId, recentHistory, null);
+    }
+
+    public SseEmitter askStream(
+            String question,
+            String personaMode,
+            Long segmentId,
+            List<AskRequest.HistoryTurn> recentHistory,
+            Long threadId) {
         String userId = getCurrentUser();
         SseEmitter emitter = new SseEmitter(60_000L);
         java.util.concurrent.atomic.AtomicBoolean clientClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -170,8 +212,9 @@ public class AnswerSynthesisEngine {
 
         CompletableFuture.runAsync(() -> {
             long start = System.currentTimeMillis();
-            CognitiveRecallRouter.RecallIntent intent = recallRouter.route(question);
-            String retrievalQuery = buildRetrievalQuery(question, recentHistory);
+            List<AskRequest.HistoryTurn> effectiveHistory = resolveEffectiveHistory(userId, threadId, recentHistory);
+            CognitiveRecallRouter.RecallIntent intent = recallRouter.routeSemantic(question, embeddingService);
+            String retrievalQuery = buildRetrievalQuery(question, effectiveHistory);
             try {
                 RetrievalContext ctx = retrieveContext(retrievalQuery, userId, intent, segmentId);
                 if (clientClosed.get()) return;
@@ -185,10 +228,11 @@ public class AnswerSynthesisEngine {
                         "intent", intent.name()));
 
                 if (ctx.directMemories.isEmpty()) {
+                    String emptyReply = "Nothing really comes to mind for that in your notes yet.";
+                    persistTurnSafe(userId, threadId, question, emptyReply, intent.name(), 0);
                     log.info("ASK_STREAM_EMPTY user={} intent={} query='{}' retrieveMs={}",
                             userId, intent, truncate(retrievalQuery, 80), ctx.retrieveMs);
-                    sendEvent(emitter, "delta", Map.of(
-                            "text", "Nothing really comes to mind for that in your notes yet."));
+                    sendEvent(emitter, "delta", Map.of("text", emptyReply));
                     sendEvent(emitter, "done", Map.of(
                             "cacheStatus", "EMPTY",
                             "timings", Map.of(
@@ -202,15 +246,25 @@ public class AnswerSynthesisEngine {
 
                 String brainPromptBlock = brainService.getCompactPromptBlock(userId, personaMode, segmentId);
                 String recallDirective = recallRouter.directiveFor(intent);
+                List<String> enrichedContexts = enrichWithStructuralSignals(userId, intent, ctx.promptContexts);
+                StringBuilder assembled = new StringBuilder();
+                boolean[] firstChunkChecked = {false};
 
                 long llmStart = System.currentTimeMillis();
                 String cacheStatus = geminiService.streamAnswer(
-                        userId, question, ctx.promptContexts, personaMode, brainPromptBlock, recallDirective, recentHistory, segmentId, delta -> {
+                        userId, question, enrichedContexts, personaMode, brainPromptBlock, recallDirective, effectiveHistory, segmentId, delta -> {
                             if (clientClosed.get()) {
                                 throw new RuntimeException("Client disconnected during SSE stream");
                             }
+                            String emitText = delta;
+                            if (!firstChunkChecked[0] && delta != null && !delta.isBlank()) {
+                                firstChunkChecked[0] = true;
+                                emitText = GeminiService.sanitizeAnswer(delta);
+                                if (emitText.isEmpty()) return;
+                            }
+                            assembled.append(emitText);
                             try {
-                                sendEvent(emitter, "delta", Map.of("text", delta));
+                                sendEvent(emitter, "delta", Map.of("text", emitText));
                             } catch (IOException ioEx) {
                                 clientClosed.set(true);
                                 throw new RuntimeException("Client disconnected during SSE stream", ioEx);
@@ -219,14 +273,27 @@ public class AnswerSynthesisEngine {
                 long llmMs = System.currentTimeMillis() - llmStart;
                 long totalMs = System.currentTimeMillis() - start;
 
-                // Async off-path ACT-R / FSRS + Hebbian plasticity reinforcement
-                cognitiveDynamicsService.recordRecallAndReinforceAsync(userId, ctx.recalledIds, ctx.activeEdgeIds);
+                String fullAnswer = assembled.toString();
+                boolean absence = isAbsenceAnswer(fullAnswer);
+                persistTurnSafe(userId, threadId, question, fullAnswer, intent.name(), absence ? 0 : ctx.sources.size());
+                if (!absence) {
+                    cognitiveDynamicsService.recordRecallAndReinforceAsync(userId, ctx.recalledIds, ctx.activeEdgeIds);
+                }
 
-                log.info("ASK_STREAM user={} intent={} mode={} cache={} retrieveMs={} pprMs={} llmMs={} totalMs={} sources={} related={} hebbianEdges={}",
-                        userId, intent, personaMode, cacheStatus, ctx.retrieveMs, ctx.graphMs, llmMs, totalMs,
-                        ctx.sources.size(), ctx.relatedIds.size(), ctx.activeEdgeIds.size());
+                log.info("ASK_STREAM user={} intent={} mode={} cache={} absence={} threadId={} retrieveMs={} pprMs={} llmMs={} totalMs={} sources={} related={} hebbianEdges={}",
+                        userId, intent, personaMode, cacheStatus, absence, threadId, ctx.retrieveMs, ctx.graphMs, llmMs, totalMs,
+                        absence ? 0 : ctx.sources.size(), absence ? 0 : ctx.relatedIds.size(), absence ? 0 : ctx.activeEdgeIds.size());
 
                 if (!clientClosed.get()) {
+                    if (absence) {
+                        sendEvent(emitter, "sources", Map.of(
+                                "sources", List.of(),
+                                "relatedMemories", List.of(),
+                                "confidence", 0.0,
+                                "retrieveMs", ctx.retrieveMs,
+                                "graphMs", ctx.graphMs,
+                                "intent", intent.name()));
+                    }
                     sendEvent(emitter, "done", Map.of(
                             "cacheStatus", cacheStatus,
                             "timings", Map.of(
@@ -293,6 +360,9 @@ public class AnswerSynthesisEngine {
         if (intent == CognitiveRecallRouter.RecallIntent.PANORAMA) {
             // Skip embedding filler phrases like "what is in my memories" — pull live salience hubs instead!
             direct = retrievePanoramaSalience(userId, segmentId, MAX_DIRECT_MEMORIES);
+        } else if (intent == CognitiveRecallRouter.RecallIntent.TEMPORAL_EVOLUTION) {
+            // Longitudinal drift recall: explicitly pair earliest notes (t0) against latest notes (t1)!
+            direct = retrieveTemporalEvolution(userId, segmentId, MAX_DIRECT_MEMORIES);
         } else {
             int searchLimit = segmentId != null ? MAX_DIRECT_MEMORIES * 4 : MAX_DIRECT_MEMORIES;
             List<SearchResult> rawDirect = searchStrategyFactory.getDefaultStrategy().search(
@@ -467,6 +537,143 @@ public class AnswerSynthesisEngine {
     private String truncate(String text, int maxChars) {
         if (text == null) return "";
         return text.length() <= maxChars ? text : text.substring(0, maxChars) + "...";
+    }
+
+    private static final java.util.regex.Pattern ABSENCE_PATTERN = java.util.regex.Pattern.compile(
+            "(nothing\\s+really\\s+comes\\s+to\\s+mind|not\\s+(?:mentioned\\s+)?in\\s+your\\s+notes|no\\s+mention\\s+of|don'?t\\s+have\\s+any\\s+notes|haven'?t\\s+(?:saved|recorded|written|mentioned)|nothing\\s+in\\s+your\\s+notes|no\\s+records?\\s+of|doesn'?t\\s+appear\\s+in\\s+your\\s+notes)",
+            java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    /**
+     * Metacognitive citation gate: strips irrelevant citations when the synthesized answer
+     * honestly concludes the user's memory has nothing on the topic.
+     */
+    public static boolean isAbsenceAnswer(String answer) {
+        if (answer == null || answer.isBlank()) return true;
+        return ABSENCE_PATTERN.matcher(answer).find();
+    }
+
+    /**
+     * Enriches prompt context with structural graph signals (repeating causal echoes & contradictions)
+     * when the router picks CONTRADICTION so the neocortex sees real cross-domain mistakes directly.
+     */
+    private List<String> enrichWithStructuralSignals(
+            String userId,
+            CognitiveRecallRouter.RecallIntent intent,
+            List<String> baseContexts) {
+        if (intent != CognitiveRecallRouter.RecallIntent.CONTRADICTION) {
+            return baseContexts;
+        }
+        try {
+            var xray = brainXRayService.analyzeForUser(userId);
+            if (xray.echoes().isEmpty() && xray.contradictions().isEmpty()) {
+                return baseContexts;
+            }
+            StringBuilder sb = new StringBuilder("[GRAPH STRUCTURAL SIGNALS — verified patterns across your memories]\n");
+            for (int i = 0; i < Math.min(2, xray.echoes().size()); i++) {
+                var e = xray.echoes().get(i);
+                sb.append("- Repeating causal pattern (").append(e.patternLabel()).append(") across ")
+                        .append(e.domainA()).append(" and ").append(e.domainB()).append(": ")
+                        .append("Set A: ").append(String.join(" -> ", e.titlesA()))
+                        .append(" | Set B: ").append(String.join(" -> ", e.titlesB())).append("\n");
+            }
+            for (int i = 0; i < Math.min(2, xray.contradictions().size()); i++) {
+                var c = xray.contradictions().get(i);
+                sb.append("- Direct contradiction: \"").append(c.sourceTitle())
+                        .append("\" vs \"").append(c.targetTitle()).append("\"");
+                if (c.explanation() != null && !c.explanation().isBlank()) {
+                    sb.append(" (").append(c.explanation()).append(")");
+                }
+                sb.append("\n");
+            }
+            List<String> enriched = new ArrayList<>(baseContexts.size() + 1);
+            enriched.add(sb.toString().trim());
+            enriched.addAll(baseContexts);
+            return enriched;
+        } catch (Exception ex) {
+            log.debug("Skipping X-Ray signal enrichment: {}", ex.getMessage());
+            return baseContexts;
+        }
+    }
+
+    /**
+     * Longitudinal recall: pairs earliest memories (t0) against most recent memories (t1)
+     * so temporal evolution answers reflect true before/after drift rather than keyword matches.
+     */
+    private List<SearchResult> retrieveTemporalEvolution(String userId, Long segmentId, int limit) {
+        int half = Math.max(2, limit / 2);
+        String segClause = segmentId != null ? "AND m.segment_id = ?" : "";
+        String sqlTemplate = """
+                SELECT m.id, m.title, m.content, m.importance_score, m.created_at,
+                       (SELECT AVG(o.satisfaction_score)::float8 FROM memory_outcomes o WHERE o.memory_id = m.id) AS avg_outcome,
+                       COALESCE((
+                           SELECT array_agg(t.name ORDER BY t.name)
+                           FROM memory_topics mt JOIN topics t ON t.id = mt.topic_id
+                           WHERE mt.memory_id = m.id
+                       ), ARRAY[]::text[]) AS tags
+                FROM memories m
+                WHERE m.user_id = ? AND m.archived = false %s
+                ORDER BY m.created_at %s, m.id %s
+                LIMIT ?
+                """;
+        List<SearchResult> earliest = queryTemporalSlice(sqlTemplate.formatted(segClause, "ASC", "ASC"), userId, segmentId, half, "EARLIEST");
+        List<SearchResult> latest = queryTemporalSlice(sqlTemplate.formatted(segClause, "DESC", "DESC"), userId, segmentId, half, "RECENT");
+
+        Map<Long, SearchResult> merged = new LinkedHashMap<>();
+        for (SearchResult r : earliest) merged.put(r.getId(), r);
+        for (SearchResult r : latest) merged.putIfAbsent(r.getId(), r);
+        return new ArrayList<>(merged.values());
+    }
+
+    private List<SearchResult> queryTemporalSlice(String sql, String userId, Long segmentId, int limit, String epochLabel) {
+        List<Object> params = new ArrayList<>();
+        params.add(userId);
+        if (segmentId != null) params.add(segmentId);
+        params.add(limit);
+        return jdbcTemplate.query(sql, (rs, rowNum) -> {
+            double avgVal = rs.getDouble("avg_outcome");
+            Double avgOutcome = rs.wasNull() ? null : Math.round(avgVal * 100.0) / 100.0;
+            java.sql.Array tagArr = rs.getArray("tags");
+            List<String> tags = (tagArr != null && tagArr.getArray() instanceof String[] arr)
+                    ? new ArrayList<>(Arrays.asList(arr))
+                    : new ArrayList<>();
+            java.sql.Timestamp ts = rs.getTimestamp("created_at");
+            String dateTag = ts != null ? ts.toInstant().toString().substring(0, 10) : "";
+            tags.add(0, epochLabel + (dateTag.isEmpty() ? "" : " " + dateTag));
+            return SearchResult.builder()
+                    .id(rs.getLong("id"))
+                    .title(rs.getString("title"))
+                    .content(rs.getString("content"))
+                    .similarityScore(0.75)
+                    .importanceScore(rs.getInt("importance_score"))
+                    .avgOutcome(avgOutcome)
+                    .tags(tags)
+                    .build();
+        }, params.toArray());
+    }
+
+    private List<AskRequest.HistoryTurn> resolveEffectiveHistory(
+            String userId, Long threadId, List<AskRequest.HistoryTurn> clientHistory) {
+        if (threadId != null && threadId > 0) {
+            try {
+                List<AskRequest.HistoryTurn> dbTurns = askThreadService.loadRecentHistory(userId, threadId);
+                if (!dbTurns.isEmpty()) {
+                    return dbTurns;
+                }
+            } catch (Exception ex) {
+                log.debug("Failed to load encrypted thread history id={}: {}", threadId, ex.getMessage());
+            }
+        }
+        return clientHistory;
+    }
+
+    private void persistTurnSafe(
+            String userId, Long threadId, String question, String answer, String intent, int sourceCount) {
+        if (threadId == null || threadId <= 0) return;
+        try {
+            askThreadService.appendTurn(userId, threadId, question, answer, intent, sourceCount);
+        } catch (Exception ex) {
+            log.warn("Failed to persist encrypted ask turn for threadId={}: {}", threadId, ex.getMessage());
+        }
     }
 
     private String getCurrentUser() {

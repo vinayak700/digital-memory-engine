@@ -27,6 +27,8 @@ public class BrainXRayService {
     private static final int MAX_DOMINO_DEPTH = 4;
     private static final Set<String> OPEN_LOOP_TAGS = Set.of(
             "incident", "bug", "risk", "issue", "todo", "roadmap", "plan", "problem", "outage", "blocker");
+    private static final Set<String> RESOLVED_TAGS = Set.of(
+            "resolved", "closed", "done", "mitigated", "fixed");
     private static final Set<RelationshipType> HIGH_SIGNAL_ECHO_TYPES = Set.of(
             RelationshipType.CAUSED_BY,
             RelationshipType.MITIGATES,
@@ -275,9 +277,15 @@ public class BrainXRayService {
             }
 
             if (chainNodes.size() >= 2 && (win > 0.0 || friction > 0.0)) {
-                impacts.add(new RawImpact(root.id(), win, friction, chainNodes, chainEdges));
-                totalWin += win;
-                totalFriction += friction;
+                // Weight real downstream leverage by log fan-out so foundational multi-hop hubs
+                // aren't eclipsed by a single isolated high-importance edge.
+                int affectedCount = chainNodes.size() - 1;
+                double fanFactor = 1.0 + 0.65 * Math.log1p(affectedCount);
+                double adjWin = win * fanFactor;
+                double adjFriction = friction * fanFactor;
+                impacts.add(new RawImpact(root.id(), adjWin, adjFriction, chainNodes, chainEdges));
+                totalWin += adjWin;
+                totalFriction += adjFriction;
             }
         }
 
@@ -476,6 +484,7 @@ public class BrainXRayService {
         List<OpenLoopInsight> loops = new ArrayList<>();
         for (NodeInfo n : nodes) {
             if (resolvedOrMitigated.contains(n.id())) continue;
+            if (hasAnyTag(n, RESOLVED_TAGS)) continue;
 
             boolean lowOutcome = n.avgOutcome() != null && n.avgOutcome() <= 2.4;
             boolean flaggedTag = hasAnyTag(n, OPEN_LOOP_TAGS);

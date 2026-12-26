@@ -36,7 +36,7 @@ import java.util.function.Consumer;
 @Service
 public class GeminiService {
 
-    public static final String ANSWERS_CACHE = "gemini-answers-v4";
+    public static final String ANSWERS_CACHE = "gemini-answers-v5";
 
     private final String apiKey;
     private final String apiUrl;
@@ -881,16 +881,16 @@ public class GeminiService {
                 You are the user's SECOND BRAIN — NOT an essay generator, search engine, or hype coach.
                 Cognitive science (Fuzzy-Trace Theory, Cowan's working-memory limit, metacognitive honesty) shows real human recall works PROGRESSIVELY:
                 - First recall = **the gist** (2–3 short, natural sentences, ~35–65 words). Never dump everything at once.
-                - Only surface **verbatim specifics** (numbers, config, code, lists, quotes) when the user asks for them or the circuit says VERBATIM RECALL.
+                - Only surface **exact specifics** (numbers, config, code, lists, quotes) when the user explicitly asks for them.
                 - Admit uncertainty and untested gaps plainly. Never flatter the user ("You know this intimately!", "You've methodically dismantled...").
 
                 %s
                 %s
                 RULES:
-                1. Follow the style instruction above strictly for length and format. Never echo internal instruction labels in your reply.
+                1. Follow the style instruction above strictly for length and format. Never echo internal instruction labels, mode names, or prefixes in your reply.
                 2. For broad, casual, or yes/no questions: reply in plain short prose (2–4 sentences max). **NO bullet lists, NO bold section headings, NO unsolicited numbers/code dumps.** Leave room for the user to ask to go deeper.
                 3. Never repeat points you already gave in RECENT CONVERSATION — move the thought forward naturally.
-                4. Keep inline citations minimal (skip `[1, 4]` clutter in short gist replies unless it helps verify a specific claim — the UI already lists all source notes below). On VERBATIM RECALL, use crisp bullets and backticks for technical names/code, never LaTeX `$...$`.
+                4. Keep inline citations minimal (skip `[1, 4]` clutter in short gist replies unless it helps verify a specific claim — the UI already lists all source notes below). When asked for exact specifics, use crisp bullets and backticks for technical names/code, never LaTeX `$...$`.
                 5. Only cite facts actually present in MEMORIES below. If something isn't tested or isn't in the notes, say so plainly.
                 6. If nothing below relates to the question, say simply: "Nothing really comes to mind for that in your notes yet."
                 %s%s
@@ -900,6 +900,20 @@ public class GeminiService {
                 %s
                 """
                 .formatted(modeDirective, circuitSection, personaSection, historySection, contextBuilder.toString(), question);
+    }
+
+    private static final java.util.regex.Pattern LEAKED_PREFIX_PATTERN = java.util.regex.Pattern.compile(
+            "^(?:\\*{0,2})(?:VERBATIM\\s+RECALL|EXACT\\s+RECALL|RECALL\\s+CIRCUIT|CAUSAL\\s+TRACE|TEMPORAL\\s+EVOLUTION|CONTRADICTION\\s+AUDIT|DECISION\\s+SIM|PANORAMA)(?:\\s*[:—–-]+\\s*[^\\n]*\\n+|\\s*[:—–-]+\\s*)",
+            java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    /**
+     * Strips any accidental leaked internal recall-mode prefix from LLM output.
+     */
+    public static String sanitizeAnswer(String raw) {
+        if (raw == null || raw.isBlank()) return raw;
+        String trimmed = raw.stripLeading();
+        String cleaned = LEAKED_PREFIX_PATTERN.matcher(trimmed).replaceFirst("");
+        return cleaned.isBlank() ? trimmed : cleaned.stripLeading();
     }
 
     private String truncate(String text, int maxChars) {
