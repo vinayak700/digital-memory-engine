@@ -14,10 +14,15 @@ import org.springframework.stereotype.Component;
  */
 @Slf4j
 @Component
+@org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(name = "app.kafka.enabled", havingValue = "true", matchIfMissing = false)
 public class MemoryEventConsumer {
 
     @KafkaListener(topics = KafkaConfig.Topics.MEMORY_EVENTS, groupId = "${spring.kafka.consumer.group-id:memory-engine-group}", containerFactory = "kafkaListenerContainerFactory")
     public void consumeEvent(MemoryDomainEvent event) {
+        if (event == null) {
+            log.warn("Skipping null/undeserializable Kafka record on {}", KafkaConfig.Topics.MEMORY_EVENTS);
+            return;
+        }
         log.info("Consuming event: type={}, memoryId={}, userId={}",
                 event.getEventType(),
                 event.getMemoryId(),

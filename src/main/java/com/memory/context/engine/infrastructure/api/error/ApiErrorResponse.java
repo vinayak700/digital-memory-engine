@@ -14,6 +14,7 @@ public class ApiErrorResponse {
     private String code;
     private String message;
     private String path;
+    private String requestId;
     private Instant timestamp;
     private Map<String, String> details;
 }

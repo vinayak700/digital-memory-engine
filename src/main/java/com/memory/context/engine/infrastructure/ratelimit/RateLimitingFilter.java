@@ -6,45 +6,70 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
-import java.time.Duration;
 import java.time.Instant;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 
 /**
- * Rate limiting filter using Redis-based token bucket algorithm.
- * Limits requests per user based on X-User-Id header.
+ * Atomic Redis-based rate limiting filter.
+ * Keys on authenticated principal (never spoofable X-User-Id header) or client IP for public endpoints.
+ * Fails open if Redis is unavailable.
  */
 @Slf4j
 @Component
 public class RateLimitingFilter extends OncePerRequestFilter {
 
     private static final String RATE_LIMIT_KEY_PREFIX = "rate-limit:";
-    private static final int MAX_REQUESTS_PER_MINUTE = 60;
-    private static final Duration WINDOW_DURATION = Duration.ofMinutes(1);
+    private static final int READ_MAX_REQUESTS_PER_MINUTE = 300;
+    private static final int WRITE_MAX_REQUESTS_PER_MINUTE = 120;
+    private static final int AUTH_MAX_REQUESTS_PER_MINUTE = 20;
+    private static final long WINDOW_SECONDS = 60L;
 
-    private final RedisTemplate<String, Object> redisTemplate;
+    // Atomic INCR + self-healing EXPIRE returning {currentCount, ttlSeconds}
+    private static final DefaultRedisScript<List> INCREMENT_SCRIPT = new DefaultRedisScript<>(
+            """
+                    local current = redis.call('INCR', KEYS[1])
+                    local ttl = redis.call('TTL', KEYS[1])
+                    if current == 1 or ttl < 0 then
+                        redis.call('EXPIRE', KEYS[1], ARGV[1])
+                        ttl = tonumber(ARGV[1])
+                        if current > 1 then
+                            redis.call('SET', KEYS[1], 1, 'EX', ARGV[1])
+                            current = 1
+                        end
+                    end
+                    return {current, ttl}
+                    """,
+            List.class);
+
+    private final org.springframework.data.redis.core.StringRedisTemplate stringRedisTemplate;
     private final ObjectMapper objectMapper;
 
-    public RateLimitingFilter(RedisTemplate<String, Object> redisTemplate, ObjectMapper objectMapper) {
-        this.redisTemplate = redisTemplate;
+    public RateLimitingFilter(
+            org.springframework.data.redis.core.StringRedisTemplate stringRedisTemplate,
+            ObjectMapper objectMapper) {
+        this.stringRedisTemplate = stringRedisTemplate;
         this.objectMapper = objectMapper;
     }
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = request.getRequestURI();
-        // Don't rate limit health checks and static endpoints
-        return path.equals("/")
+        return "OPTIONS".equalsIgnoreCase(request.getMethod())
+                || path.equals("/")
                 || path.startsWith("/actuator")
-                || path.equals("/api/test");
+                || path.equals("/error");
     }
 
     @Override
@@ -53,58 +78,81 @@ public class RateLimitingFilter extends OncePerRequestFilter {
             HttpServletResponse response,
             FilterChain filterChain) throws ServletException, IOException {
 
-        String userId = request.getHeader("X-User-Id");
-        if (userId == null || userId.isBlank()) {
-            // Let the security filter handle missing user ID
-            filterChain.doFilter(request, response);
-            return;
+        String path = request.getRequestURI();
+        String method = request.getMethod();
+        boolean isAuthEndpoint = path.startsWith("/api/v1/auth/login")
+                || path.startsWith("/api/v1/auth/signup")
+                || path.equals("/api/v1/auth/google")
+                || path.startsWith("/api/v1/auth/forgot-password")
+                || path.startsWith("/api/v1/auth/reset-password")
+                || path.startsWith("/api/v1/auth/change-password");
+        boolean isReadOnly = "GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method);
+        int limit = isAuthEndpoint
+                ? AUTH_MAX_REQUESTS_PER_MINUTE
+                : (isReadOnly ? READ_MAX_REQUESTS_PER_MINUTE : WRITE_MAX_REQUESTS_PER_MINUTE);
+
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        String subject;
+        if (auth != null && auth.isAuthenticated() && !"anonymousUser".equals(auth.getName())) {
+            subject = "user:" + auth.getName();
+        } else {
+            subject = "ip:" + resolveClientIp(request);
         }
 
-        String key = RATE_LIMIT_KEY_PREFIX + userId;
+        String bucket = isAuthEndpoint ? "auth:" : (isReadOnly ? "api-read:" : "api-write:");
+        String key = RATE_LIMIT_KEY_PREFIX + bucket + subject;
 
         try {
-            Long currentCount = redisTemplate.opsForValue().increment(key);
+            @SuppressWarnings("unchecked")
+            List<Object> result = stringRedisTemplate.execute(
+                    INCREMENT_SCRIPT,
+                    Collections.singletonList(key),
+                    String.valueOf(WINDOW_SECONDS));
 
-            if (currentCount == null) {
-                currentCount = 1L;
+            long currentCount = 1L;
+            long ttl = WINDOW_SECONDS;
+            if (result != null && result.size() >= 2) {
+                if (result.get(0) instanceof Number n) {
+                    currentCount = n.longValue();
+                }
+                if (result.get(1) instanceof Number n && n.longValue() > 0) {
+                    ttl = n.longValue();
+                }
             }
 
-            // Set expiry on first request
-            if (currentCount == 1) {
-                redisTemplate.expire(key, WINDOW_DURATION.toSeconds(), TimeUnit.SECONDS);
-            }
+            response.setHeader("X-RateLimit-Limit", String.valueOf(limit));
+            response.setHeader("X-RateLimit-Remaining", String.valueOf(Math.max(0, limit - currentCount)));
+            response.setHeader("X-RateLimit-Reset", String.valueOf(Instant.now().plusSeconds(ttl).getEpochSecond()));
 
-            // Add rate limit headers
-            Long ttl = redisTemplate.getExpire(key, TimeUnit.SECONDS);
-            response.setHeader("X-RateLimit-Limit", String.valueOf(MAX_REQUESTS_PER_MINUTE));
-            response.setHeader("X-RateLimit-Remaining",
-                    String.valueOf(Math.max(0, MAX_REQUESTS_PER_MINUTE - currentCount)));
-            response.setHeader("X-RateLimit-Reset",
-                    String.valueOf(Instant.now().plusSeconds(ttl != null ? ttl : 60).getEpochSecond()));
-
-            if (currentCount > MAX_REQUESTS_PER_MINUTE) {
-                log.warn("Rate limit exceeded for user: {}, count: {}", userId, currentCount);
+            if (currentCount > limit) {
+                log.warn("Rate limit exceeded for {} (count={}, limit={})", key, currentCount, limit);
                 sendRateLimitResponse(response, ttl);
                 return;
             }
-
-            filterChain.doFilter(request, response);
-
         } catch (Exception e) {
-            log.error("Rate limiting error for user: {}", userId, e);
-            // On Redis failure, allow the request (fail open)
-            filterChain.doFilter(request, response);
+            log.warn("Rate limiting bypassed due to Redis error: {}", e.getMessage());
         }
+
+        filterChain.doFilter(request, response);
     }
 
-    private void sendRateLimitResponse(HttpServletResponse response, Long ttlSeconds) throws IOException {
+    private String resolveClientIp(HttpServletRequest request) {
+        String forwarded = request.getHeader("X-Forwarded-For");
+        if (forwarded != null && !forwarded.isBlank()) {
+            return forwarded.split(",")[0].trim();
+        }
+        return request.getRemoteAddr();
+    }
+
+    private void sendRateLimitResponse(HttpServletResponse response, long ttlSeconds) throws IOException {
         response.setStatus(HttpStatus.TOO_MANY_REQUESTS.value());
+        response.setHeader(HttpHeaders.RETRY_AFTER, String.valueOf(Math.max(1L, ttlSeconds)));
         response.setContentType(MediaType.APPLICATION_JSON_VALUE);
 
         Map<String, Object> errorBody = Map.of(
                 "code", "RATE_LIMIT_EXCEEDED",
                 "message", "Too many requests. Please try again later.",
-                "retryAfterSeconds", ttlSeconds != null ? ttlSeconds : 60);
+                "retryAfterSeconds", ttlSeconds);
 
         response.getWriter().write(objectMapper.writeValueAsString(errorBody));
     }

@@ -36,6 +36,7 @@ public class AuditEvent {
     private String eventType;
 
     @Column(name = "event_data", columnDefinition = "jsonb")
+    @org.hibernate.annotations.JdbcTypeCode(org.hibernate.type.SqlTypes.JSON)
     private String eventData;
 
     @Column(name = "occurred_at", nullable = false)
