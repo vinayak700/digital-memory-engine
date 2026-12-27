@@ -134,17 +134,20 @@ public class SemanticCacheService {
         String ns = namespace(cacheName, userId);
 
         try {
-            List<String> invertedIndexKeys = queryKeywords.stream()
-                    .map(kw -> CACHE_INVERTED_INDEX_PREFIX + ns + ":" + kw)
+            List<byte[]> invertedKeyBytes = queryKeywords.stream()
+                    .map(kw -> (CACHE_INVERTED_INDEX_PREFIX + ns + ":" + hashToken(ns, kw))
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8))
                     .toList();
 
-            Set<Object> candidateKeyObjs = redisTemplate.opsForSet().union(invertedIndexKeys);
-            if (candidateKeyObjs == null || candidateKeyObjs.isEmpty()) {
+            Set<byte[]> rawCandidates = redisTemplate.execute((RedisCallback<Set<byte[]>>) connection ->
+                    connection.setCommands().sUnion(invertedKeyBytes.toArray(new byte[0][])));
+            if (rawCandidates == null || rawCandidates.isEmpty()) {
                 return SemanticCacheResult.miss();
             }
 
-            List<String> candidateKeys = candidateKeyObjs.stream()
-                    .map(Object::toString)
+            List<String> candidateKeys = rawCandidates.stream()
+                    .filter(Objects::nonNull)
+                    .map(b -> new String(b, java.nio.charset.StandardCharsets.UTF_8))
                     .filter(key -> key.startsWith(CACHE_ENTRY_PREFIX + ns + ":"))
                     .limit(100)
                     .toList();
@@ -175,7 +178,7 @@ public class SemanticCacheService {
                             entries.add(entry);
                             l1Cache.put(entryKey, entry);
                         } else if (result == null) {
-                            cleanupStaleInvertedIndexEntriesAsync(ns, entryKey);
+                            cleanupStaleInvertedIndexEntriesAsync(ns, entryKey, queryKeywords);
                         }
                     }
                 }
@@ -219,12 +222,13 @@ public class SemanticCacheService {
 
         try {
             SemanticCacheEntry entry = new SemanticCacheEntry(question, keywords, value, relevanceScore);
-            String entryKey = CACHE_ENTRY_PREFIX + ns + ":" +
-                    keywords.stream().sorted().collect(Collectors.joining("_"));
+            String joinedSorted = keywords.stream().sorted().collect(Collectors.joining("_"));
+            String entryKey = CACHE_ENTRY_PREFIX + ns + ":" + hashToken(ns, "entry|" + joinedSorted);
             String indexKey = CACHE_INDEX_PREFIX + ns;
             Duration ttl = Duration.ofMinutes(ttlMinutes);
 
-            // Single Redis pipeline batch collapses ~15 sequential Upstash TLS round trips into 1
+            // Single Redis pipeline batch collapses ~15 sequential Upstash TLS round trips into 1.
+            // Entry values are AES-256-GCM encrypted by EncryptedRedisSerializer; set members are opaque blind-hashed keys.
             long ttlSeconds = ttl.toSeconds();
             redisTemplate.executePipelined((RedisCallback<Object>) connection -> {
                 byte[] idxKeyBytes = indexKey.getBytes(java.nio.charset.StandardCharsets.UTF_8);
@@ -232,20 +236,18 @@ public class SemanticCacheService {
                 var valSerializer = (org.springframework.data.redis.serializer.RedisSerializer<Object>) redisTemplate.getValueSerializer();
                 byte[] entryKeyBytes = entryKey.getBytes(java.nio.charset.StandardCharsets.UTF_8);
                 byte[] entryValBytes = valSerializer.serialize(entry);
-                byte[] entryRefBytes = valSerializer.serialize(entryKey);
+                byte[] entryRefBytes = entryKey.getBytes(java.nio.charset.StandardCharsets.UTF_8);
 
                 if (entryValBytes != null) {
                     connection.stringCommands().setEx(entryKeyBytes, ttlSeconds, entryValBytes);
                 }
-                if (entryRefBytes != null) {
-                    connection.setCommands().sAdd(idxKeyBytes, entryRefBytes);
-                    connection.keyCommands().expire(idxKeyBytes, ttlSeconds);
-                    for (String keyword : keywords) {
-                        byte[] invKeyBytes = (CACHE_INVERTED_INDEX_PREFIX + ns + ":" + keyword)
-                                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                        connection.setCommands().sAdd(invKeyBytes, entryRefBytes);
-                        connection.keyCommands().expire(invKeyBytes, ttlSeconds);
-                    }
+                connection.setCommands().sAdd(idxKeyBytes, entryRefBytes);
+                connection.keyCommands().expire(idxKeyBytes, ttlSeconds);
+                for (String keyword : keywords) {
+                    byte[] invKeyBytes = (CACHE_INVERTED_INDEX_PREFIX + ns + ":" + hashToken(ns, keyword))
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    connection.setCommands().sAdd(invKeyBytes, entryRefBytes);
+                    connection.keyCommands().expire(invKeyBytes, ttlSeconds);
                 }
                 return null;
             });
@@ -268,9 +270,14 @@ public class SemanticCacheService {
         l1Cache.asMap().keySet().removeIf(k -> k.startsWith(entryPrefix));
 
         try {
-            Set<Object> entryKeys = redisTemplate.opsForSet().members(indexKey);
-            if (entryKeys != null && !entryKeys.isEmpty()) {
-                List<String> keysToDelete = entryKeys.stream().map(Object::toString).toList();
+            byte[] idxBytes = indexKey.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            Set<byte[]> entryKeysRaw = redisTemplate.execute((RedisCallback<Set<byte[]>>) connection ->
+                    connection.setCommands().sMembers(idxBytes));
+            if (entryKeysRaw != null && !entryKeysRaw.isEmpty()) {
+                List<String> keysToDelete = entryKeysRaw.stream()
+                        .filter(Objects::nonNull)
+                        .map(b -> new String(b, java.nio.charset.StandardCharsets.UTF_8))
+                        .toList();
                 redisTemplate.delete(keysToDelete);
             }
             redisTemplate.delete(indexKey);
@@ -324,23 +331,40 @@ public class SemanticCacheService {
     }
 
     @Async
-    public void cleanupStaleInvertedIndexEntriesAsync(String namespace, String entryKey) {
+    public void cleanupStaleInvertedIndexEntriesAsync(String namespace, String entryKey, Set<String> keywords) {
+        if (keywords == null || keywords.isEmpty()) {
+            return;
+        }
         try {
-            String prefix = CACHE_ENTRY_PREFIX + namespace + ":";
-            if (entryKey.startsWith(prefix)) {
-                String keywordsPart = entryKey.substring(prefix.length());
-                for (String kw : keywordsPart.split("_")) {
-                    String invertedKey = CACHE_INVERTED_INDEX_PREFIX + namespace + ":" + kw;
-                    redisTemplate.opsForSet().remove(invertedKey, entryKey);
+            byte[] member = entryKey.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            redisTemplate.executePipelined((RedisCallback<Object>) connection -> {
+                for (String kw : keywords) {
+                    byte[] invKey = (CACHE_INVERTED_INDEX_PREFIX + namespace + ":" + hashToken(namespace, kw))
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    connection.setCommands().sRem(invKey, member);
                 }
-            }
+                return null;
+            });
         } catch (Exception e) {
-            log.debug("Failed async cleanup of stale cache entry {}: {}", entryKey, e.getMessage());
+            log.debug("Failed async cleanup of stale cache entry: {}", e.getMessage());
         }
     }
 
     private String namespace(String cacheName, String userId) {
         return cacheName + ":" + userId;
+    }
+
+    /**
+     * One-way SHA-256 hash scoped to namespace so zero plaintext question words appear in Redis keys.
+     */
+    static String hashToken(String ns, String token) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest((ns + "|" + token).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(digest).substring(0, 16);
+        } catch (Exception e) {
+            return Integer.toHexString((ns + "|" + token).hashCode());
+        }
     }
 
     private static String escapeGlob(String input) {

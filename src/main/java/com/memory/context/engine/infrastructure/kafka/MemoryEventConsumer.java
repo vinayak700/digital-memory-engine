@@ -41,8 +41,7 @@ public class MemoryEventConsumer {
     }
 
     private void handleCreated(MemoryCreatedEvent event) {
-        log.debug("Processing memory created: id={}, title={}",
-                event.getMemoryId(), event.getTitle());
+        log.debug("Processing memory created: id={}", event.getMemoryId());
         // Future: trigger vector embedding generation
     }
 

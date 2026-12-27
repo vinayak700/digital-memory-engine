@@ -40,11 +40,15 @@ class MediaObjectStorageServiceTest {
         props.setKeyPrefix("/prod/media/");
         MediaObjectStorageService svc = new MediaObjectStorageService(props);
         String key = svc.buildObjectKey("user/../evil", 42L, "../../my photo\"bad.png");
-        assertThat(key).startsWith("prod/media/user_.._evil/42/");
-        assertThat(key).endsWith(".png");
+        assertThat(key).startsWith("prod/media/");
+        assertThat(key).endsWith(".enc");
+        assertThat(key).doesNotContain("evil");
+        assertThat(key).doesNotContain("42");
+        assertThat(key).doesNotContain("photo");
         assertThat(key).doesNotContain("\"");
         assertThat(key).doesNotContain("\\");
-        assertThat(key.split("/")).hasSize(5); // prod/media/<user>/<memoryId>/<uuid-file>
+        assertThat(key.split("/")).hasSize(3); // prod/media/<uuid>.enc
+        assertThat(MediaObjectStorageService.isEncryptedObjectKey(key)).isTrue();
     }
 
     @Test

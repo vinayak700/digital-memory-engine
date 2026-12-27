@@ -36,6 +36,7 @@ public class VectorSearchStrategy implements SearchStrategy {
     private final EmbeddingService embeddingService;
     private final HybridReranker hybridReranker;
     private final PlatformTransactionManager transactionManager;
+    private final com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto;
 
     private TransactionTemplate readOnlyTx() {
         TransactionTemplate tt = new TransactionTemplate(transactionManager);
@@ -67,20 +68,29 @@ public class VectorSearchStrategy implements SearchStrategy {
                 List<SearchResult> vectorResults = executeVectorSearch(vectorLiteral, userId, candidateLimit);
                 accumulateRrf(fused, vectorResults, WEIGHT_VECTOR);
             } catch (Exception e) {
-                log.warn("Vector search failed, continuing with FTS/trigram: {}", e.getMessage());
+                log.warn("Vector search failed, continuing with blind-index/FTS: {}", e.getMessage());
             }
         }
 
-        // 2. Multilingual-safe Full-Text Search
+        // 2. Encrypted blind-index GIN keyword search (O(log N), zero plaintext in SQL index)
         try {
-            List<SearchResult> ftsResults = executeFullTextSearch(query, userId, candidateLimit);
-            accumulateRrf(fused, ftsResults, WEIGHT_FTS);
+            List<SearchResult> blindResults = executeBlindTokenSearch(query, userId, candidateLimit);
+            accumulateRrf(fused, blindResults, WEIGHT_FTS);
         } catch (Exception e) {
-            log.warn("FTS search failed, falling back to trigram/ILIKE: {}", e.getMessage());
+            log.debug("Blind-index search skipped: {}", e.getMessage());
         }
 
-        // 3. Trigram fuzzy search for extra recall only when vector + FTS are sparse
-        //    (avoids 240ms pg_trgm content scan when we already have strong candidates)
+        // 3. Multilingual-safe Full-Text Search (dual-read support for legacy unencrypted rows)
+        if (fused.size() < Math.min(limit * 2, 12)) {
+            try {
+                List<SearchResult> ftsResults = executeFullTextSearch(query, userId, candidateLimit);
+                accumulateRrf(fused, ftsResults, WEIGHT_FTS);
+            } catch (Exception e) {
+                log.warn("FTS search failed, falling back to trigram/ILIKE: {}", e.getMessage());
+            }
+        }
+
+        // 4. Trigram fuzzy search for extra recall only when vector + blind-index + FTS are sparse
         if (fused.size() < Math.min(limit, 5)) {
             try {
                 List<SearchResult> trgmResults = executeTrigramSearch(query, userId, candidateLimit);
@@ -90,7 +100,7 @@ public class VectorSearchStrategy implements SearchStrategy {
             }
         }
 
-        // 4. Last-resort keyword OR LIKE fallback if vector + FTS + trigram all returned 0 candidates
+        // 5. Last-resort keyword OR LIKE fallback (matches legacy plaintext rows only)
         if (fused.isEmpty()) {
             try {
                 List<SearchResult> likeResults = executeFallbackLikeSearch(query, userId, candidateLimit);
@@ -228,12 +238,50 @@ public class VectorSearchStrategy implements SearchStrategy {
                             """,
                     (rs, rowNum) -> SearchResult.builder()
                             .id(rs.getLong("id"))
-                            .title(rs.getString("title"))
-                            .content(rs.getString("content"))
+                            .title(decryptTitle(userId, rs.getString("title")))
+                            .content(decryptContent(userId, rs.getString("content")))
                             .similarityScore(Math.max(0.0, rs.getDouble("similarity")))
                             .build(),
                     vectorLiteral, userId, vectorLiteral, limit);
         });
+    }
+
+    private List<SearchResult> executeBlindTokenSearch(String query, String userId, int limit) {
+        String[] queryTokens = fieldCrypto.computeQueryBlindTokens(userId, query);
+        if (queryTokens.length == 0) {
+            return List.of();
+        }
+        int totalQueryTokens = queryTokens.length;
+        return jdbcTemplate.query(
+                connection -> {
+                    var ps = connection.prepareStatement(
+                            """
+                                    SELECT id, title, content,
+                                           (SELECT COUNT(*)::float8
+                                              FROM unnest(search_tokens) tok
+                                             WHERE tok = ANY(?)) / ? AS overlap
+                                    FROM memories
+                                    WHERE user_id = ?
+                                      AND archived = false
+                                      AND search_tokens IS NOT NULL
+                                      AND search_tokens && ?
+                                    ORDER BY overlap DESC, importance_score DESC, created_at DESC
+                                    LIMIT ?
+                                    """);
+                    var sqlArr = connection.createArrayOf("text", queryTokens);
+                    ps.setArray(1, sqlArr);
+                    ps.setDouble(2, totalQueryTokens);
+                    ps.setString(3, userId);
+                    ps.setArray(4, sqlArr);
+                    ps.setInt(5, limit);
+                    return ps;
+                },
+                (rs, rowNum) -> SearchResult.builder()
+                        .id(rs.getLong("id"))
+                        .title(decryptTitle(userId, rs.getString("title")))
+                        .content(decryptContent(userId, rs.getString("content")))
+                        .similarityScore(Math.min(1.0, rs.getDouble("overlap")))
+                        .build());
     }
 
     private static final Set<String> FTS_STOP_WORDS = Set.of(
@@ -290,6 +338,7 @@ public class VectorSearchStrategy implements SearchStrategy {
                         FROM memories
                         WHERE user_id = ?
                           AND archived = false
+                          AND title NOT LIKE 'enc:v1:%'
                           AND to_tsvector('simple', COALESCE(title, '') || ' ' || COALESCE(content, ''))
                               @@ websearch_to_tsquery('simple', ?)
                         ORDER BY rank DESC, importance_score DESC, created_at DESC
@@ -297,8 +346,8 @@ public class VectorSearchStrategy implements SearchStrategy {
                         """,
                 (rs, rowNum) -> SearchResult.builder()
                         .id(rs.getLong("id"))
-                        .title(rs.getString("title"))
-                        .content(rs.getString("content"))
+                        .title(decryptTitle(userId, rs.getString("title")))
+                        .content(decryptContent(userId, rs.getString("content")))
                         .similarityScore(Math.min(1.0, rs.getDouble("rank")))
                         .build(),
                 ftsQuery, userId, ftsQuery, limit);
@@ -311,7 +360,7 @@ public class VectorSearchStrategy implements SearchStrategy {
         boolean fuzzyContent = lowerQuery.length() <= 32 && wordCount <= 3;
 
         // Use the GIN-indexed `%` operator with SET LOCAL pg_trgm.similarity_threshold = 0.12.
-        // Skip LOWER(content) % on long multi-word queries to avoid ~240ms CPU recheck burns on misses.
+        // Skip LOWER(content) % on long multi-word queries and skip encrypted rows (`enc:v1:%`).
         return readOnlyTx().execute(status -> {
             jdbcTemplate.execute("SET LOCAL pg_trgm.similarity_threshold = 0.12");
             String sql = fuzzyContent
@@ -321,6 +370,7 @@ public class VectorSearchStrategy implements SearchStrategy {
                             FROM memories
                             WHERE user_id = ?
                               AND archived = false
+                              AND title NOT LIKE 'enc:v1:%'
                               AND (
                                   LOWER(title) LIKE ? ESCAPE '\\'
                                   OR LOWER(content) LIKE ? ESCAPE '\\'
@@ -336,6 +386,7 @@ public class VectorSearchStrategy implements SearchStrategy {
                             FROM memories
                             WHERE user_id = ?
                               AND archived = false
+                              AND title NOT LIKE 'enc:v1:%'
                               AND (
                                   LOWER(title) LIKE ? ESCAPE '\\'
                                   OR LOWER(content) LIKE ? ESCAPE '\\'
@@ -351,8 +402,8 @@ public class VectorSearchStrategy implements SearchStrategy {
                     sql,
                     (rs, rowNum) -> SearchResult.builder()
                             .id(rs.getLong("id"))
-                            .title(rs.getString("title"))
-                            .content(rs.getString("content"))
+                            .title(decryptTitle(userId, rs.getString("title")))
+                            .content(decryptContent(userId, rs.getString("content")))
                             .similarityScore(rs.getDouble("sim"))
                             .build(),
                     params);
@@ -391,7 +442,7 @@ public class VectorSearchStrategy implements SearchStrategy {
         String sql = """
                 SELECT id, title, content, 0.5 AS similarity
                 FROM memories
-                WHERE user_id = ? AND archived = false AND (%s)
+                WHERE user_id = ? AND archived = false AND title NOT LIKE 'enc:v1:%' AND (%s)
                 ORDER BY importance_score DESC, created_at DESC
                 LIMIT ?
                 """.formatted(whereClause);
@@ -399,11 +450,21 @@ public class VectorSearchStrategy implements SearchStrategy {
         return jdbcTemplate.query(sql,
                 (rs, rowNum) -> SearchResult.builder()
                         .id(rs.getLong("id"))
-                        .title(rs.getString("title"))
-                        .content(rs.getString("content"))
+                        .title(decryptTitle(userId, rs.getString("title")))
+                        .content(decryptContent(userId, rs.getString("content")))
                         .similarityScore(rs.getDouble("similarity"))
                         .build(),
                 params.toArray());
+    }
+
+    private String decryptTitle(String userId, String raw) {
+        return fieldCrypto.decrypt(userId,
+                com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_TITLE, raw);
+    }
+
+    private String decryptContent(String userId, String raw) {
+        return fieldCrypto.decrypt(userId,
+                com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTENT, raw);
     }
 
     private static String escapeLike(String input) {

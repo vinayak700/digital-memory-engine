@@ -60,12 +60,16 @@ public class MemoryService {
     private final com.memory.context.engine.domain.brain.service.BrainConsolidationService brainService;
     private final com.memory.context.engine.domain.llm.UserLlmConnectionService llmConnectionService;
     private final com.memory.context.engine.domain.intelligence.AskThreadService askThreadService;
+    private final com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto;
     private final org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
 
     @Transactional
     public MemoryResponse createMemory(CreateMemoryRequest request) {
         String userId = currentUser();
-        log.info("Creating memory for user={}, title='{}'", userId, request.getTitle());
+        String plainTitle = request.getTitle().trim();
+        String plainContent = request.getContent();
+        log.info("Creating memory for user={}, titleLen={}, contentLen={}",
+                userId, plainTitle.length(), plainContent == null ? 0 : plainContent.length());
 
         if (request.getSegmentId() != null) {
             brainService.validateSegmentOwnership(userId, request.getSegmentId());
@@ -73,22 +77,21 @@ public class MemoryService {
 
         Map<String, Object> context = request.getContext();
         if (context == null || context.isEmpty()) {
-            context = keywordExtractionService.extractContextMetadata(
-                    request.getTitle(),
-                    request.getContent());
+            context = keywordExtractionService.extractContextMetadata(plainTitle, plainContent);
         }
 
         var salience = com.memory.context.engine.domain.cognition.SalienceClassifier.classify(
-                request.getTitle(), request.getContent(), request.getImportanceScore());
+                plainTitle, plainContent, request.getImportanceScore());
 
         Memory memory = Memory.builder()
                 .userId(userId)
-                .title(request.getTitle().trim())
-                .content(request.getContent())
+                .title(fieldCrypto.encrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_TITLE, plainTitle))
+                .content(fieldCrypto.encrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTENT, plainContent))
                 .importanceScore(request.getImportanceScore())
                 .salienceType(salience.type().name())
                 .salienceWeight(salience.weight())
-                .context(context)
+                .searchTokens(fieldCrypto.computeBlindTokens(userId, plainTitle, plainContent))
+                .context(fieldCrypto.encryptJsonMap(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTEXT, context))
                 .archived(false)
                 .segmentId(request.getSegmentId())
                 .validFrom(java.time.Instant.now())
@@ -100,7 +103,7 @@ public class MemoryService {
         eventPublisher.publishEvent(new MemoryCreatedEvent(
                 saved.getId(),
                 userId,
-                saved.getTitle(),
+                "",
                 saved.getImportanceScore()));
 
         evictUserCaches(userId, null);
@@ -259,13 +262,29 @@ public class MemoryService {
         Set<String> updatedFields = new HashSet<>();
         boolean textChanged = false;
 
+        String plainTitle = fieldCrypto.decrypt(userId,
+                com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_TITLE,
+                memory.getTitle());
+        String plainContent = fieldCrypto.decrypt(userId,
+                com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTENT,
+                memory.getContent());
+        Map<String, Object> decryptedCtx = fieldCrypto.decryptJsonMap(userId,
+                com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTEXT,
+                memory.getContext());
+
         if (request.getTitle() != null) {
-            memory.setTitle(request.getTitle().trim());
+            plainTitle = request.getTitle().trim();
+            memory.setTitle(fieldCrypto.encrypt(userId,
+                    com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_TITLE,
+                    plainTitle));
             updatedFields.add("title");
             textChanged = true;
         }
         if (request.getContent() != null) {
-            memory.setContent(request.getContent());
+            plainContent = request.getContent();
+            memory.setContent(fieldCrypto.encrypt(userId,
+                    com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTENT,
+                    plainContent));
             updatedFields.add("content");
             textChanged = true;
         }
@@ -273,8 +292,8 @@ public class MemoryService {
             memory.setImportanceScore(request.getImportanceScore());
             updatedFields.add("importanceScore");
         }
-        Map<String, Object> mergedContext = memory.getContext() != null
-                ? new LinkedHashMap<>(memory.getContext())
+        Map<String, Object> mergedContext = decryptedCtx != null
+                ? new LinkedHashMap<>(decryptedCtx)
                 : new LinkedHashMap<>();
         boolean contextModified = false;
 
@@ -289,14 +308,17 @@ public class MemoryService {
         }
         if (textChanged) {
             Map<String, Object> keywords = keywordExtractionService.extractContextMetadata(
-                    memory.getTitle(), memory.getContent());
+                    plainTitle, plainContent);
             if (keywords != null) {
                 mergedContext.putAll(keywords);
                 contextModified = true;
             }
+            memory.setSearchTokens(fieldCrypto.computeBlindTokens(userId, plainTitle, plainContent));
         }
         if (contextModified) {
-            memory.setContext(mergedContext);
+            memory.setContext(fieldCrypto.encryptJsonMap(userId,
+                    com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTEXT,
+                    mergedContext));
             updatedFields.add("context");
         }
         if (request.getTags() != null) {
@@ -315,7 +337,7 @@ public class MemoryService {
 
         if (textChanged || request.getImportanceScore() != null) {
             var salience = com.memory.context.engine.domain.cognition.SalienceClassifier.classify(
-                    memory.getTitle(), memory.getContent(), memory.getImportanceScore());
+                    plainTitle, plainContent, memory.getImportanceScore());
             memory.setSalienceType(salience.type().name());
             memory.setSalienceWeight(salience.weight());
         }
@@ -409,19 +431,26 @@ public class MemoryService {
         Long resolutionMemoryId = null;
         String trimmedNote = note == null ? "" : note.trim();
         if (!trimmedNote.isEmpty()) {
-            String baseTitle = target.getTitle() == null ? "Open loop" : target.getTitle().trim();
+            String plainTargetTitle = fieldCrypto.decrypt(userId,
+                    com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_TITLE,
+                    target.getTitle());
+            String baseTitle = (plainTargetTitle == null || plainTargetTitle.isBlank()) ? "Open loop" : plainTargetTitle.trim();
             String resTitle = "Resolved: " + (baseTitle.length() > 72 ? baseTitle.substring(0, 72) : baseTitle);
             Map<String, Object> ctx = keywordExtractionService.extractContextMetadata(resTitle, trimmedNote);
             var salience = com.memory.context.engine.domain.cognition.SalienceClassifier.classify(resTitle, trimmedNote, 7);
 
             Memory resolution = Memory.builder()
                     .userId(userId)
-                    .title(resTitle)
-                    .content(trimmedNote)
+                    .title(fieldCrypto.encrypt(userId,
+                            com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_TITLE, resTitle))
+                    .content(fieldCrypto.encrypt(userId,
+                            com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTENT, trimmedNote))
                     .importanceScore(7)
                     .salienceType(salience.type().name())
                     .salienceWeight(salience.weight())
-                    .context(ctx)
+                    .searchTokens(fieldCrypto.computeBlindTokens(userId, resTitle, trimmedNote))
+                    .context(fieldCrypto.encryptJsonMap(userId,
+                            com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTEXT, ctx))
                     .archived(false)
                     .segmentId(target.getSegmentId())
                     .validFrom(java.time.Instant.now())
@@ -435,7 +464,9 @@ public class MemoryService {
                     .targetMemory(target)
                     .relationshipType(com.memory.context.engine.domain.relationship.entity.RelationshipType.RESOLVES)
                     .strength(java.math.BigDecimal.valueOf(0.95))
-                    .reason("Closed open loop")
+                    .reason(fieldCrypto.encrypt(userId,
+                            com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_REL_REASON,
+                            "Closed open loop"))
                     .autoGenerated(false)
                     .build();
             relationshipRepository.save(rel);
@@ -443,7 +474,7 @@ public class MemoryService {
             eventPublisher.publishEvent(new MemoryCreatedEvent(
                     savedRes.getId(),
                     userId,
-                    savedRes.getTitle(),
+                    "",
                     savedRes.getImportanceScore()));
         }
 

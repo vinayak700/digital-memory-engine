@@ -34,8 +34,9 @@ public class AskController {
 
     @PostMapping
     public ResponseEntity<AnswerResponse> ask(@Valid @RequestBody AskRequest request) {
-        log.debug("Received question (POST): {} mode={} threadId={}",
-                request.getQuestion(), request.getPersonaMode(), request.getThreadId());
+        int qLen = request.getQuestion() == null ? 0 : request.getQuestion().length();
+        log.debug("Received question (POST): qLen={} mode={} threadId={}",
+                qLen, request.getPersonaMode(), request.getThreadId());
         return ResponseEntity.ok(answerEngine.ask(
                 request.getQuestion(), request.getPersonaMode(), request.getSegmentId(),
                 request.getRecentHistory(), request.getThreadId()));
@@ -43,8 +44,9 @@ public class AskController {
 
     @PostMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter askStream(@Valid @RequestBody AskRequest request) {
-        log.debug("Received streaming question: {} mode={} threadId={}",
-                request.getQuestion(), request.getPersonaMode(), request.getThreadId());
+        int qLen = request.getQuestion() == null ? 0 : request.getQuestion().length();
+        log.debug("Received streaming question: qLen={} mode={} threadId={}",
+                qLen, request.getPersonaMode(), request.getThreadId());
         return answerEngine.askStream(
                 request.getQuestion(), request.getPersonaMode(), request.getSegmentId(),
                 request.getRecentHistory(), request.getThreadId());
@@ -55,7 +57,8 @@ public class AskController {
             @RequestParam("q") String question,
             @RequestParam(value = "mode", required = false, defaultValue = "STANDARD") String mode,
             @RequestParam(value = "segmentId", required = false) Long segmentId) {
-        log.debug("Received question (GET): {} mode={}", question, mode);
+        int qLen = question == null ? 0 : question.length();
+        log.debug("Received question (GET): qLen={} mode={}", qLen, mode);
         return ResponseEntity.ok(answerEngine.ask(question, mode, segmentId));
     }
 

@@ -27,6 +27,7 @@ public class BrainDigestService {
 
     private final JdbcTemplate jdbcTemplate;
     private final BrainXRayService brainXRayService;
+    private final com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto;
 
     private final Cache<String, BrainDigest> digestCache = Caffeine.newBuilder()
             .maximumSize(1000)
@@ -71,7 +72,7 @@ public class BrainDigestService {
                         """,
                 (rs, rowNum) -> new HighlightNote(
                         rs.getLong("id"),
-                        rs.getString("title"),
+                        fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_TITLE, rs.getString("title")),
                         Math.round(rs.getDouble("surprise") * 100.0) / 100.0,
                         rs.getInt("importance_score")),
                 userId);

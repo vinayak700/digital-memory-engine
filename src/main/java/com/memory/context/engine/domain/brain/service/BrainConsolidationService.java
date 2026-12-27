@@ -70,6 +70,7 @@ public class BrainConsolidationService {
     private final GeminiService geminiService;
     private final ObjectMapper objectMapper;
     private final org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
+    private final com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto;
     private final TransactionTemplate txTemplate;
     private final TransactionTemplate readTxTemplate;
 
@@ -83,6 +84,37 @@ public class BrainConsolidationService {
     @Value("${app.brain.consolidation.enabled:true}")
     private boolean consolidationEnabled;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    public BrainConsolidationService(
+            PersonalBrainModelRepository modelRepository,
+            BrainConsolidationStateRepository stateRepository,
+            MemorySegmentRepository segmentRepository,
+            MemoryRepository memoryRepository,
+            MemoryOutcomeRepository outcomeRepository,
+            MemoryRelationshipRepository relationshipRepository,
+            EnvelopeCryptoService cryptoService,
+            GeminiService geminiService,
+            ObjectMapper objectMapper,
+            org.springframework.jdbc.core.JdbcTemplate jdbcTemplate,
+            PlatformTransactionManager transactionManager,
+            @org.springframework.beans.factory.annotation.Autowired(required = false)
+            com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto) {
+        this.modelRepository = modelRepository;
+        this.stateRepository = stateRepository;
+        this.segmentRepository = segmentRepository;
+        this.memoryRepository = memoryRepository;
+        this.outcomeRepository = outcomeRepository;
+        this.relationshipRepository = relationshipRepository;
+        this.cryptoService = cryptoService;
+        this.geminiService = geminiService;
+        this.objectMapper = objectMapper;
+        this.jdbcTemplate = jdbcTemplate;
+        this.fieldCrypto = fieldCrypto;
+        this.txTemplate = new TransactionTemplate(transactionManager);
+        this.readTxTemplate = new TransactionTemplate(transactionManager);
+        this.readTxTemplate.setReadOnly(true);
+    }
+
     public BrainConsolidationService(
             PersonalBrainModelRepository modelRepository,
             BrainConsolidationStateRepository stateRepository,
@@ -95,19 +127,8 @@ public class BrainConsolidationService {
             ObjectMapper objectMapper,
             org.springframework.jdbc.core.JdbcTemplate jdbcTemplate,
             PlatformTransactionManager transactionManager) {
-        this.modelRepository = modelRepository;
-        this.stateRepository = stateRepository;
-        this.segmentRepository = segmentRepository;
-        this.memoryRepository = memoryRepository;
-        this.outcomeRepository = outcomeRepository;
-        this.relationshipRepository = relationshipRepository;
-        this.cryptoService = cryptoService;
-        this.geminiService = geminiService;
-        this.objectMapper = objectMapper;
-        this.jdbcTemplate = jdbcTemplate;
-        this.txTemplate = new TransactionTemplate(transactionManager);
-        this.readTxTemplate = new TransactionTemplate(transactionManager);
-        this.readTxTemplate.setReadOnly(true);
+        this(modelRepository, stateRepository, segmentRepository, memoryRepository, outcomeRepository,
+                relationshipRepository, cryptoService, geminiService, objectMapper, jdbcTemplate, transactionManager, null);
     }
 
     public static String scopeKeyFor(Long segmentId) {
@@ -663,18 +684,30 @@ public class BrainConsolidationService {
         if (!delta.isEmpty()) {
             List<Long> ids = delta.stream().map(Memory::getId).toList();
             for (MemoryOutcome o : outcomeRepository.findByMemoryIdIn(ids)) {
+                String rawSum = o.getOutcomeSummary();
+                String sum = fieldCrypto != null
+                        ? fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_OUT_SUMMARY, rawSum)
+                        : rawSum;
                 outcomesByMemory.computeIfAbsent(o.getMemory().getId(), k -> new ArrayList<>())
-                        .add(new OutcomeSnapshot(o.getSatisfactionScore(), o.getOutcomeSummary()));
+                        .add(new OutcomeSnapshot(o.getSatisfactionScore(), sum));
             }
         }
 
         List<DeltaMemorySnapshot> deltaSnapshots = delta.stream()
-                .map(m -> new DeltaMemorySnapshot(
-                        m.getId(),
-                        m.getTitle(),
-                        m.getContent(),
-                        m.getImportanceScore(),
-                        m.getTopics() == null ? List.of() : m.getTopics().stream().map(Topic::getName).sorted().toList()))
+                .map(m -> {
+                    String t = fieldCrypto != null
+                            ? fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_TITLE, m.getTitle())
+                            : m.getTitle();
+                    String c = fieldCrypto != null
+                            ? fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTENT, m.getContent())
+                            : m.getContent();
+                    return new DeltaMemorySnapshot(
+                            m.getId(),
+                            t,
+                            c,
+                            m.getImportanceScore(),
+                            m.getTopics() == null ? List.of() : m.getTopics().stream().map(Topic::getName).sorted().toList());
+                })
                 .toList();
 
         return new ConsolidationContext(

@@ -27,6 +27,7 @@ public class MemoryOutcomeService {
     private final MemoryRepository memoryRepository;
     private final JdbcTemplate jdbcTemplate;
     private final com.memory.context.engine.infrastructure.cache.UserCacheEvictor userCacheEvictor;
+    private final com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto;
 
     public record CheckInItem(
             Long memoryId,
@@ -66,10 +67,15 @@ public class MemoryOutcomeService {
             throw new IllegalArgumentException("Satisfaction score must be between 1 and 5");
         }
 
+        String encryptedSummary = fieldCrypto.encrypt(
+                currentUser,
+                com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_OUT_SUMMARY,
+                summary);
+
         MemoryOutcome outcome = MemoryOutcome.builder()
                 .memory(memory)
                 .satisfactionScore(satisfactionScore)
-                .outcomeSummary(summary)
+                .outcomeSummary(encryptedSummary)
                 .recordedAt(Instant.now())
                 .build();
 
@@ -89,10 +95,11 @@ public class MemoryOutcomeService {
         int boundedDays = Math.max(0, Math.min(minAgeDays, 365));
         Instant cutoff = Instant.now().minus(boundedDays, ChronoUnit.DAYS);
 
+        // Fetch full m.content (never SQL LEFT() on AES-GCM ciphertext) and truncate after decryption
         String sql = """
                 SELECT m.id,
                        m.title,
-                       LEFT(m.content, 200) AS excerpt,
+                       m.content AS excerpt,
                        m.importance_score,
                        m.created_at,
                        COALESCE((
@@ -137,10 +144,19 @@ public class MemoryOutcomeService {
             if (arr != null && arr.getArray() instanceof String[] strs) {
                 tags = Arrays.asList(strs);
             }
+            String title = fieldCrypto.decrypt(currentUser,
+                    com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_TITLE,
+                    rs.getString("title"));
+            String rawExcerpt = fieldCrypto.decrypt(currentUser,
+                    com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTENT,
+                    rs.getString("excerpt"));
+            String excerpt = rawExcerpt != null && rawExcerpt.length() > 200
+                    ? rawExcerpt.substring(0, 200)
+                    : rawExcerpt;
             return new CheckInItem(
                     rs.getLong("id"),
-                    rs.getString("title"),
-                    rs.getString("excerpt"),
+                    title,
+                    excerpt,
                     rs.getInt("importance_score"),
                     tags,
                     rs.getBoolean("is_decision"),
@@ -171,7 +187,9 @@ public class MemoryOutcomeService {
                     return new FeedbackEntry(
                             rs.getLong("id"),
                             rs.getInt("satisfaction_score"),
-                            rs.getString("outcome_summary"),
+                            fieldCrypto.decrypt(currentUser,
+                                    com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_OUT_SUMMARY,
+                                    rs.getString("outcome_summary")),
                             ts != null ? ts.toInstant() : null
                     );
                 },

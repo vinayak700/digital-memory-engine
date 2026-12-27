@@ -17,7 +17,6 @@ import java.util.*;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class SpreadingActivationEngine {
 
     private static final int MAX_EDGES_LOADED = 3000;
@@ -26,6 +25,20 @@ public class SpreadingActivationEngine {
     private static final double CONVERGENCE_EPS = 1e-4;
 
     private final JdbcTemplate jdbcTemplate;
+    private final com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public SpreadingActivationEngine(
+            JdbcTemplate jdbcTemplate,
+            @org.springframework.beans.factory.annotation.Autowired(required = false)
+            com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto) {
+        this.jdbcTemplate = jdbcTemplate;
+        this.fieldCrypto = fieldCrypto;
+    }
+
+    public SpreadingActivationEngine(JdbcTemplate jdbcTemplate) {
+        this(jdbcTemplate, null);
+    }
 
     public SpreadingResult spread(
             String userId,
@@ -49,14 +62,20 @@ public class SpreadingActivationEngine {
                         ORDER BY r.strength DESC, r.co_activation_count DESC
                         LIMIT ?
                         """,
-                (rs, rowNum) -> new GraphEdge(
-                        rs.getLong("id"),
-                        rs.getLong("source_memory_id"),
-                        rs.getLong("target_memory_id"),
-                        RelationshipType.fromStringSafe(rs.getString("relationship_type")),
-                        rs.getBigDecimal("strength") != null ? rs.getBigDecimal("strength").doubleValue() : 0.7,
-                        rs.getString("reason"),
-                        rs.getInt("co_activation_count")),
+                (rs, rowNum) -> {
+                    String rawReason = rs.getString("reason");
+                    String reason = fieldCrypto != null
+                            ? fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_REL_REASON, rawReason)
+                            : rawReason;
+                    return new GraphEdge(
+                            rs.getLong("id"),
+                            rs.getLong("source_memory_id"),
+                            rs.getLong("target_memory_id"),
+                            RelationshipType.fromStringSafe(rs.getString("relationship_type")),
+                            rs.getBigDecimal("strength") != null ? rs.getBigDecimal("strength").doubleValue() : 0.7,
+                            reason,
+                            rs.getInt("co_activation_count"));
+                },
                 userId, userId, MAX_EDGES_LOADED);
 
         if (edges.isEmpty()) {

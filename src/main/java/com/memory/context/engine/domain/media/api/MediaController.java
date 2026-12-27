@@ -62,8 +62,11 @@ public class MediaController {
         boolean isR2 = "R2".equalsIgnoreCase(media.getStorageProvider())
                 && media.getObjectKey() != null
                 && !media.getObjectKey().isBlank();
+        boolean isEncryptedR2 = isR2 && com.memory.context.engine.domain.media.storage.MediaObjectStorageService
+                .isEncryptedObjectKey(media.getObjectKey());
 
-        if (isR2 && redirect) {
+        // Only redirect directly to R2 for legacy unencrypted objects; encrypted blobs stream-decrypt securely here
+        if (isR2 && !isEncryptedR2 && redirect) {
             String signedUrl = mediaService.createPresignedUrlFor(media);
             return ResponseEntity.status(HttpStatus.FOUND)
                     .header(HttpHeaders.LOCATION, signedUrl)
@@ -71,6 +74,7 @@ public class MediaController {
                     .build();
         }
 
+        String plainFileName = mediaService.decryptFileName(media);
         String rawMime = media.getMimeType() != null ? media.getMimeType().trim().toLowerCase() : MediaType.APPLICATION_OCTET_STREAM_VALUE;
         MediaType contentType;
         try {
@@ -78,7 +82,7 @@ public class MediaController {
         } catch (IllegalArgumentException e) {
             contentType = MediaType.APPLICATION_OCTET_STREAM;
         }
-        String disposition = MediaService.contentDispositionFor(media.getMimeType(), media.getFileName());
+        String disposition = MediaService.contentDispositionFor(media.getMimeType(), plainFileName);
 
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(contentType);
@@ -86,13 +90,16 @@ public class MediaController {
         headers.set(HttpHeaders.CACHE_CONTROL, "private, max-age=86400");
         headers.set("X-Content-Type-Options", "nosniff");
         headers.set("X-Media-Storage", isR2 ? "R2" : "POSTGRES");
+        if (isEncryptedR2 || (!isR2 && mediaService.isEncryptedBytes(media.getData()))) {
+            headers.set("X-Media-Encrypted", "AES-256-GCM");
+        }
         headers.set(HttpHeaders.CONTENT_DISPOSITION, disposition);
 
-        byte[] pgData = isR2 ? null : media.getData();
+        byte[] pgData = isR2 ? null : mediaService.decryptPostgresBytes(media);
         long total = isR2 ? media.getSizeBytes() : (pgData != null ? pgData.length : 0L);
 
         // Support RFC 9110 single byte-range requests (including suffix ranges bytes=-500)
-        // For R2 objects, fetches ONLY the requested byte slice directly from R2 (no full-file heap buffering)
+        // For encrypted R2 objects, fetches & decrypts ONLY the covering 256KB chunk(s) (O(1) seek latency)
         if (rangeHeader != null && rangeHeader.startsWith("bytes=") && total > 0) {
             String spec = rangeHeader.substring(6).split(",")[0].trim();
             int dash = spec.indexOf('-');
@@ -123,7 +130,7 @@ public class MediaController {
                 }
                 end = Math.min(end, total - 1);
                 byte[] slice = isR2
-                        ? mediaService.readObjectRange(media.getObjectKey(), start, end)
+                        ? mediaService.readObjectRange(media.getUserId(), media.getObjectKey(), start, end)
                         : Arrays.copyOfRange(pgData, (int) start, (int) end + 1);
                 headers.set(HttpHeaders.CONTENT_RANGE, "bytes " + start + "-" + end + "/" + total);
                 headers.setContentLength(slice.length);
@@ -134,7 +141,9 @@ public class MediaController {
             }
         }
 
-        byte[] body = isR2 ? mediaService.readObjectBytes(media.getObjectKey()) : (pgData != null ? pgData : new byte[0]);
+        byte[] body = isR2
+                ? mediaService.readObjectBytes(media.getUserId(), media.getObjectKey())
+                : (pgData != null ? pgData : new byte[0]);
         headers.setContentLength(body.length);
         return new ResponseEntity<>(body, headers, HttpStatus.OK);
     }

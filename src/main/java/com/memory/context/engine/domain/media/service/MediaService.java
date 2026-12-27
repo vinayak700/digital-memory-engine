@@ -40,9 +40,17 @@ public class MediaService {
     private final GeminiService geminiService;
     private final EmbeddingService embeddingService;
     private final MediaObjectStorageService objectStorage;
+    private final com.memory.context.engine.domain.media.storage.ChunkedMediaCipher mediaCipher;
+    private final com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto;
     private final JdbcTemplate jdbcTemplate;
     private final com.memory.context.engine.infrastructure.cache.UserCacheEvictor userCacheEvictor;
     private final org.springframework.transaction.support.TransactionTemplate transactionTemplate;
+
+    private final com.github.benmanes.caffeine.cache.Cache<String, com.memory.context.engine.domain.media.storage.ChunkedMediaCipher.Header> headerCache =
+            com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
+                    .maximumSize(2000)
+                    .expireAfterWrite(java.time.Duration.ofHours(6))
+                    .build();
 
     public MediaDto uploadMedia(
             Long memoryId,
@@ -136,22 +144,25 @@ public class MediaService {
                 String storageProvider = MediaObjectStorageService.PROVIDER_POSTGRES;
                 String objectKey = null;
                 String etag = null;
+                byte[] encryptedBytes;
                 if (useR2) {
                     String candidateKey = objectStorage.buildObjectKey(userId, memoryId, fileName);
-                    String disposition = contentDispositionFor(mimeType, fileName);
+                    encryptedBytes = mediaCipher.encrypt(userId, candidateKey, bytes);
                     MediaObjectStorageService.StoredObject stored =
-                            objectStorage.putObject(candidateKey, bytes, mimeType, disposition);
+                            objectStorage.putObject(candidateKey, encryptedBytes, "application/octet-stream", "attachment");
                     uploadedR2Keys.add(stored.objectKey());
                     storageProvider = stored.provider();
                     objectKey = stored.objectKey();
                     etag = stored.etag();
+                } else {
+                    encryptedBytes = mediaCipher.encrypt(userId, "pg:" + memoryId, bytes);
                 }
 
                 prepared.add(new PreparedUpload(
                         fileName,
                         mimeType,
                         mediaType,
-                        useR2 ? null : bytes,
+                        useR2 ? null : encryptedBytes,
                         bytes.length,
                         storageProvider,
                         objectKey,
@@ -182,14 +193,28 @@ public class MediaService {
                     throw new AccessDeniedException("You do not have access to this memory");
                 }
 
+                String plainTitle = fieldCrypto.decrypt(userId,
+                        com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_TITLE, memory.getTitle());
+                String plainContent = fieldCrypto.decrypt(userId,
+                        com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTENT, memory.getContent());
+                Map<String, Object> plainContext = fieldCrypto.decryptJsonMap(userId,
+                        com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTEXT, memory.getContext());
+
                 List<MediaDto> savedList = new ArrayList<>();
                 StringBuilder extractedAppend = new StringBuilder();
 
                 for (PreparedUpload p : prepared) {
+                    String encName = fieldCrypto.encrypt(userId,
+                            com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEDIA_NAME, p.fileName());
+                    String encSummary = fieldCrypto.encrypt(userId,
+                            com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEDIA_SUMMARY, p.extraction().getSummary());
+                    String encText = fieldCrypto.encrypt(userId,
+                            com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEDIA_TEXT, p.extraction().getExtractedText());
+
                     MemoryMedia media = MemoryMedia.builder()
                             .memoryId(memoryId)
                             .userId(userId)
-                            .fileName(p.fileName())
+                            .fileName(encName)
                             .mimeType(p.mimeType())
                             .mediaType(p.mediaType())
                             .sizeBytes(p.sizeBytes())
@@ -200,19 +225,19 @@ public class MediaService {
                             .storageProvider(p.storageProvider())
                             .objectKey(p.objectKey())
                             .etag(p.etag())
-                            .aiSummary(p.extraction().getSummary())
-                            .aiExtractedText(p.extraction().getExtractedText())
+                            .aiSummary(encSummary)
+                            .aiExtractedText(encText)
                             .processingStatus("READY")
                             .build();
 
                     media = mediaRepository.save(media);
-                    mergeIntoMemoryContext(memory, media);
+                    plainContext = mergeIntoPlainMemoryContext(plainContext, media, p.fileName(), p.extraction().getSummary(), p.extraction().getExtractedText());
 
                     if (p.extraction().getExtractedText() != null
                             && !p.extraction().getExtractedText().isBlank()
                             && !"text".equals(p.mediaType())) {
                         String marker = "[AI extracted from " + p.fileName() + "]";
-                        String currentContent = memory.getContent() != null ? memory.getContent() : "";
+                        String currentContent = plainContent != null ? plainContent : "";
                         if (!currentContent.contains(marker)) {
                             String snippet = p.extraction().getExtractedText().length() > 3500
                                     ? p.extraction().getExtractedText().substring(0, 3500) + "…"
@@ -226,17 +251,22 @@ public class MediaService {
                         }
                     }
 
-                    savedList.add(MediaDto.from(media));
-                    log.info("Stored media id={} memoryId={} provider={} type={} size={}B extracted={}",
+                    savedList.add(toDecryptedDto(media, userId));
+                    log.info("Stored encrypted media id={} memoryId={} provider={} type={} size={}B extracted={}",
                             media.getId(), memoryId, p.storageProvider(), p.mediaType(), p.sizeBytes(), p.extraction().isExtracted());
                 }
 
                 if (extractedAppend.length() > 0) {
-                    String base = memory.getContent() != null ? memory.getContent().trim() : "";
-                    memory.setContent(base + extractedAppend);
+                    String base = plainContent != null ? plainContent.trim() : "";
+                    plainContent = base + extractedAppend;
                 }
 
-                recomputeEffectiveMediaType(memory);
+                plainContext = recomputeEffectiveMediaTypePlain(plainContext);
+                memory.setContent(fieldCrypto.encrypt(userId,
+                        com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTENT, plainContent));
+                memory.setContext(fieldCrypto.encryptJsonMap(userId,
+                        com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTEXT, plainContext));
+                memory.setSearchTokens(fieldCrypto.computeBlindTokens(userId, plainTitle, plainContent));
                 memoryRepository.save(memory);
                 return savedList;
             });
@@ -273,7 +303,7 @@ public class MediaService {
         }
         return mediaRepository.findMetadataByMemoryIdAndUserId(memoryId, userId)
                 .stream()
-                .map(MediaDto::fromView)
+                .map(v -> toDecryptedDto(v, userId))
                 .toList();
     }
 
@@ -296,30 +326,72 @@ public class MediaService {
     @Transactional(readOnly = true)
     public SignedUrlDto getSignedMediaUrl(Long mediaId) {
         MemoryMedia media = loadAuthorizedBinary(mediaId);
-        if (MediaObjectStorageService.PROVIDER_R2.equalsIgnoreCase(media.getStorageProvider())
+        boolean isR2 = MediaObjectStorageService.PROVIDER_R2.equalsIgnoreCase(media.getStorageProvider())
                 && media.getObjectKey() != null
                 && !media.getObjectKey().isBlank()
-                && objectStorage.isR2Active()) {
-            String disposition = contentDispositionFor(media.getMimeType(), media.getFileName());
+                && objectStorage.isR2Active();
+        // Encrypted R2 objects (.enc) MUST stream-decrypt through /api/v1/media/{id} so raw ciphertext never reaches browser elements.
+        if (isR2 && !MediaObjectStorageService.isEncryptedObjectKey(media.getObjectKey())) {
+            String plainName = decryptFileName(media);
+            String disposition = contentDispositionFor(media.getMimeType(), plainName);
             String url = objectStorage.createPresignedGetUrl(media.getObjectKey(), media.getMimeType(), disposition);
             return new SignedUrlDto(url, objectStorage.getPresignTtlSeconds(), MediaObjectStorageService.PROVIDER_R2, true);
         }
-        return new SignedUrlDto("/api/v1/media/" + mediaId, 0, MediaObjectStorageService.PROVIDER_POSTGRES, false);
+        return new SignedUrlDto("/api/v1/media/" + mediaId, 0,
+                isR2 ? MediaObjectStorageService.PROVIDER_R2 : MediaObjectStorageService.PROVIDER_POSTGRES, false);
     }
 
-    public byte[] readObjectBytes(String objectKey) {
-        return objectStorage.getObject(objectKey);
+    public String decryptFileName(MemoryMedia media) {
+        return fieldCrypto.decrypt(media.getUserId(),
+                com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEDIA_NAME,
+                media.getFileName());
     }
 
-    public byte[] readObjectRange(String objectKey, long start, long end) {
-        return objectStorage.getObjectRange(objectKey, start, end);
+    public boolean isEncryptedBytes(byte[] bytes) {
+        return mediaCipher.isEncrypted(bytes);
+    }
+
+    public byte[] decryptPostgresBytes(MemoryMedia media) {
+        byte[] raw = media.getData();
+        if (raw == null || raw.length == 0) {
+            return new byte[0];
+        }
+        return mediaCipher.decryptFull(media.getUserId(), "pg:" + media.getMemoryId(), raw);
+    }
+
+    public byte[] readObjectBytes(String userId, String objectKey) {
+        byte[] raw = objectStorage.getObject(objectKey);
+        return mediaCipher.decryptFull(userId, objectKey, raw);
+    }
+
+    /**
+     * O(1) random-access HTTP Range decryption for video/audio seeking on encrypted R2 objects.
+     * Caches immutable 38-byte DMEE1 headers so repeat seeks execute 1 single R2 RTT.
+     */
+    public byte[] readObjectRange(String userId, String objectKey, long start, long end) {
+        if (!MediaObjectStorageService.isEncryptedObjectKey(objectKey)) {
+            return objectStorage.getObjectRange(objectKey, start, end);
+        }
+        com.memory.context.engine.domain.media.storage.ChunkedMediaCipher.Header header =
+                headerCache.get(objectKey, k -> {
+                    byte[] hdrBytes = objectStorage.getObjectRange(
+                            k, 0, com.memory.context.engine.domain.media.storage.ChunkedMediaCipher.HEADER_BYTES - 1L);
+                    return mediaCipher.parseHeader(hdrBytes);
+                });
+        if (header == null || header.plaintextSize() == 0) {
+            return new byte[0];
+        }
+        long safeEnd = Math.min(end, header.plaintextSize() - 1L);
+        var sliceSpec = mediaCipher.computeEncryptedSlice(header, start, safeEnd);
+        byte[] encryptedSlice = objectStorage.getObjectRange(objectKey, sliceSpec.encStartByte(), sliceSpec.encEndByte());
+        return mediaCipher.decryptRange(userId, objectKey, header, start, safeEnd, sliceSpec.firstChunk(), encryptedSlice);
     }
 
     public String createPresignedUrlFor(MemoryMedia media) {
         return objectStorage.createPresignedGetUrl(
                 media.getObjectKey(),
                 media.getMimeType(),
-                contentDispositionFor(media.getMimeType(), media.getFileName()));
+                contentDispositionFor(media.getMimeType(), decryptFileName(media)));
     }
 
     public int getPresignTtlSeconds() {
@@ -349,6 +421,9 @@ public class MediaService {
         }
         Long memoryId = media.getMemoryId();
         String r2ObjectKey = media.getObjectKey();
+        if (r2ObjectKey != null) {
+            headerCache.invalidate(r2ObjectKey);
+        }
         mediaRepository.delete(media);
         mediaRepository.flush();
 
@@ -366,9 +441,10 @@ public class MediaService {
         }
 
         memoryRepository.findById(memoryId).ifPresent(mem -> {
-            Map<String, Object> ctx = mem.getContext() != null
-                    ? new LinkedHashMap<>(mem.getContext())
-                    : new LinkedHashMap<>();
+            Map<String, Object> ctx = fieldCrypto.decryptJsonMap(userId,
+                    com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTEXT,
+                    mem.getContext());
+            ctx = ctx != null ? new LinkedHashMap<>(ctx) : new LinkedHashMap<>();
             Object raw = ctx.get("attachments");
             if (raw instanceof List<?> list) {
                 List<Object> filtered = new ArrayList<>();
@@ -382,9 +458,10 @@ public class MediaService {
                     filtered.add(item);
                 }
                 ctx.put("attachments", filtered);
-                mem.setContext(ctx);
             }
-            recomputeEffectiveMediaType(mem);
+            ctx = recomputeEffectiveMediaTypePlain(ctx);
+            mem.setContext(fieldCrypto.encryptJsonMap(userId,
+                    com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTEXT, ctx));
             memoryRepository.save(mem);
             evictMemoryCache(userId, memoryId);
         });
@@ -448,10 +525,15 @@ public class MediaService {
         for (LegacyRow row : rows) {
             if (row.data() == null) continue;
             try {
-                String key = objectStorage.buildObjectKey(row.userId(), row.memoryId(), row.fileName());
-                String disp = contentDispositionFor(row.mimeType(), row.fileName());
+                byte[] plainBytes = mediaCipher.decryptFull(row.userId(), "pg:" + row.memoryId(), row.data());
+                String plainName = fieldCrypto.decrypt(row.userId(),
+                        com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEDIA_NAME, row.fileName());
+                String key = objectStorage.buildObjectKey(row.userId(), row.memoryId(), plainName);
+                byte[] encryptedBytes = mediaCipher.encrypt(row.userId(), key, plainBytes);
                 MediaObjectStorageService.StoredObject stored =
-                        objectStorage.putObject(key, row.data(), row.mimeType(), disp);
+                        objectStorage.putObject(key, encryptedBytes, "application/octet-stream", "attachment");
+                String encName = fieldCrypto.encrypt(row.userId(),
+                        com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEDIA_NAME, plainName);
 
                 int updated = jdbcTemplate.update(
                         """
@@ -459,13 +541,14 @@ public class MediaService {
                                 SET storage_provider = 'R2',
                                     object_key = ?,
                                     etag = ?,
+                                    file_name = ?,
                                     data = NULL
                                 WHERE id = ? AND storage_provider = 'POSTGRES'
                                 """,
-                        stored.objectKey(), stored.etag(), row.id());
+                        stored.objectKey(), stored.etag(), encName, row.id());
                 if (updated == 1) {
                     migrated++;
-                    bytesMoved += row.data().length;
+                    bytesMoved += encryptedBytes.length;
                 } else {
                     // Concurrent worker migrated this row already; remove duplicate object
                     objectStorage.deleteObjectQuietly(stored.objectKey());
@@ -547,9 +630,14 @@ public class MediaService {
     }
 
     @SuppressWarnings("unchecked")
-    private void mergeIntoMemoryContext(Memory memory, MemoryMedia media) {
-        Map<String, Object> ctx = memory.getContext() != null
-                ? new LinkedHashMap<>(memory.getContext())
+    private Map<String, Object> mergeIntoPlainMemoryContext(
+            Map<String, Object> plainContext,
+            MemoryMedia media,
+            String plainFileName,
+            String plainSummary,
+            String plainExtractedText) {
+        Map<String, Object> ctx = plainContext != null
+                ? new LinkedHashMap<>(plainContext)
                 : new LinkedHashMap<>();
 
         List<Map<String, Object>> attachments = new ArrayList<>();
@@ -564,27 +652,26 @@ public class MediaService {
         Map<String, Object> entry = new LinkedHashMap<>();
         entry.put("id", "cloud-" + media.getId());
         entry.put("cloudMediaId", media.getId());
-        entry.put("name", media.getFileName());
+        entry.put("name", plainFileName);
         entry.put("mimeType", media.getMimeType());
         entry.put("mediaType", media.getMediaType());
         entry.put("size", media.getSizeBytes());
         entry.put("durationSec", media.getDurationSec());
         entry.put("width", media.getWidth());
         entry.put("height", media.getHeight());
-        entry.put("aiSummary", media.getAiSummary());
-        entry.put("aiExtractedText", media.getAiExtractedText());
+        entry.put("aiSummary", plainSummary);
+        entry.put("aiExtractedText", plainExtractedText);
         entry.put("storedLocally", false);
         entry.put("cloudUrl", "/media/" + media.getId());
         entry.put("createdAt", Instant.now().toString());
         attachments.add(entry);
         ctx.put("attachments", attachments);
-
-        memory.setContext(ctx);
+        return ctx;
     }
 
-    private void recomputeEffectiveMediaType(Memory memory) {
-        Map<String, Object> ctx = memory.getContext() != null
-                ? new LinkedHashMap<>(memory.getContext())
+    private Map<String, Object> recomputeEffectiveMediaTypePlain(Map<String, Object> plainContext) {
+        Map<String, Object> ctx = plainContext != null
+                ? new LinkedHashMap<>(plainContext)
                 : new LinkedHashMap<>();
         Set<String> types = new LinkedHashSet<>();
         Object raw = ctx.get("attachments");
@@ -602,7 +689,45 @@ public class MediaService {
         } else {
             ctx.put("mediaType", "mixed");
         }
-        memory.setContext(ctx);
+        return ctx;
+    }
+
+    private MediaDto toDecryptedDto(MemoryMedia m, String userId) {
+        return MediaDto.builder()
+                .id(m.getId())
+                .memoryId(m.getMemoryId())
+                .fileName(fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEDIA_NAME, m.getFileName()))
+                .mimeType(m.getMimeType())
+                .mediaType(m.getMediaType())
+                .sizeBytes(m.getSizeBytes())
+                .durationSec(m.getDurationSec())
+                .width(m.getWidth())
+                .height(m.getHeight())
+                .aiSummary(fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEDIA_SUMMARY, m.getAiSummary()))
+                .aiExtractedText(fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEDIA_TEXT, m.getAiExtractedText()))
+                .processingStatus(m.getProcessingStatus())
+                .storageProvider(m.getStorageProvider())
+                .createdAt(m.getCreatedAt())
+                .build();
+    }
+
+    private MediaDto toDecryptedDto(MemoryMediaRepository.MediaMetadataView v, String userId) {
+        return MediaDto.builder()
+                .id(v.getId())
+                .memoryId(v.getMemoryId())
+                .fileName(fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEDIA_NAME, v.getFileName()))
+                .mimeType(v.getMimeType())
+                .mediaType(v.getMediaType())
+                .sizeBytes(v.getSizeBytes())
+                .durationSec(v.getDurationSec())
+                .width(v.getWidth())
+                .height(v.getHeight())
+                .aiSummary(fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEDIA_SUMMARY, v.getAiSummary()))
+                .aiExtractedText(fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEDIA_TEXT, v.getAiExtractedText()))
+                .processingStatus(v.getProcessingStatus())
+                .storageProvider(v.getStorageProvider())
+                .createdAt(v.getCreatedAt())
+                .build();
     }
 
     private void evictMemoryCache(String userId, Long memoryId) {

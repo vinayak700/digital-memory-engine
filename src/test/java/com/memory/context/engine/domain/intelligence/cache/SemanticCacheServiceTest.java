@@ -84,22 +84,40 @@ class SemanticCacheServiceTest {
 
         semanticCacheService.store("gemini-answers", "alice", "apple pie", "Apple pie is delicious.", 1.0);
 
+        String ns = "gemini-answers:alice";
+        String expectedEntryKey = "semantic:entry:" + ns + ":" + SemanticCacheService.hashToken(ns, "entry|apple_pie");
+        String expectedAppleKey = "semantic:inverted:" + ns + ":" + SemanticCacheService.hashToken(ns, "apple");
+        String expectedPieKey = "semantic:inverted:" + ns + ":" + SemanticCacheService.hashToken(ns, "pie");
+
         verify(redisTemplate, times(1)).executePipelined(any(org.springframework.data.redis.core.RedisCallback.class));
         verify(strCmd).setEx(
-                argThat(b -> new String(b, java.nio.charset.StandardCharsets.UTF_8).startsWith("semantic:entry:gemini-answers:alice:")),
+                argThat(b -> new String(b, java.nio.charset.StandardCharsets.UTF_8).equals(expectedEntryKey)),
                 anyLong(),
                 any(byte[].class));
+        byte[] expectedEntryBytes = expectedEntryKey.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         verify(setCmd).sAdd(
-                argThat(b -> new String(b, java.nio.charset.StandardCharsets.UTF_8).equals("semantic:inverted:gemini-answers:alice:apple")),
-                any(byte[].class));
+                argThat(b -> new String(b, java.nio.charset.StandardCharsets.UTF_8).equals(expectedAppleKey)),
+                eq(expectedEntryBytes));
         verify(setCmd).sAdd(
-                argThat(b -> new String(b, java.nio.charset.StandardCharsets.UTF_8).equals("semantic:inverted:gemini-answers:alice:pie")),
-                any(byte[].class));
+                argThat(b -> new String(b, java.nio.charset.StandardCharsets.UTF_8).equals(expectedPieKey)),
+                eq(expectedEntryBytes));
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void testLookupHitsSameUser() {
-        when(setOps.union(anyList())).thenReturn(Set.of("semantic:entry:gemini-answers:alice:apple_pie"));
+        org.springframework.data.redis.connection.RedisConnection conn =
+                mock(org.springframework.data.redis.connection.RedisConnection.class);
+        org.springframework.data.redis.connection.RedisSetCommands setCmd =
+                mock(org.springframework.data.redis.connection.RedisSetCommands.class);
+        when(conn.setCommands()).thenReturn(setCmd);
+        String ns = "gemini-answers:alice";
+        String entryKey = "semantic:entry:" + ns + ":" + SemanticCacheService.hashToken(ns, "entry|apple_pie");
+        when(setCmd.sUnion(any(byte[][].class)))
+                .thenReturn(Set.of(entryKey.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        when(redisTemplate.execute(any(org.springframework.data.redis.core.RedisCallback.class)))
+                .thenAnswer(inv -> ((org.springframework.data.redis.core.RedisCallback<Object>) inv.getArgument(0)).doInRedis(conn));
+
         SemanticCacheEntry mockEntry = new SemanticCacheEntry(
                 "apple pie is good", Set.of("apple", "pie"), "Alice Answer", 1.0);
         when(valueOps.multiGet(anyList())).thenReturn(List.of(mockEntry));
@@ -111,9 +129,18 @@ class SemanticCacheServiceTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void testCrossUserCacheIsolationPreventsLeak() {
+        org.springframework.data.redis.connection.RedisConnection conn =
+                mock(org.springframework.data.redis.connection.RedisConnection.class);
+        org.springframework.data.redis.connection.RedisSetCommands setCmd =
+                mock(org.springframework.data.redis.connection.RedisSetCommands.class);
+        when(conn.setCommands()).thenReturn(setCmd);
         // Even if Redis somehow returned Alice's key, Bob's lookup must filter it out strictly.
-        when(setOps.union(anyList())).thenReturn(Set.of("semantic:entry:gemini-answers:alice:apple_pie"));
+        when(setCmd.sUnion(any(byte[][].class)))
+                .thenReturn(Set.of("semantic:entry:gemini-answers:alice:deadbeef".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        when(redisTemplate.execute(any(org.springframework.data.redis.core.RedisCallback.class)))
+                .thenAnswer(inv -> ((org.springframework.data.redis.core.RedisCallback<Object>) inv.getArgument(0)).doInRedis(conn));
 
         SemanticCacheResult bobResult = semanticCacheService.lookup("gemini-answers", "bob", "apple pie");
 
@@ -122,8 +149,16 @@ class SemanticCacheServiceTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void testLookupMissWhenInvertedIndexEmpty() {
-        when(setOps.union(anyList())).thenReturn(Collections.emptySet());
+        org.springframework.data.redis.connection.RedisConnection conn =
+                mock(org.springframework.data.redis.connection.RedisConnection.class);
+        org.springframework.data.redis.connection.RedisSetCommands setCmd =
+                mock(org.springframework.data.redis.connection.RedisSetCommands.class);
+        when(conn.setCommands()).thenReturn(setCmd);
+        when(setCmd.sUnion(any(byte[][].class))).thenReturn(Collections.emptySet());
+        when(redisTemplate.execute(any(org.springframework.data.redis.core.RedisCallback.class)))
+                .thenAnswer(inv -> ((org.springframework.data.redis.core.RedisCallback<Object>) inv.getArgument(0)).doInRedis(conn));
 
         SemanticCacheResult result = semanticCacheService.lookup("gemini-answers", "alice", "unknown topic");
 

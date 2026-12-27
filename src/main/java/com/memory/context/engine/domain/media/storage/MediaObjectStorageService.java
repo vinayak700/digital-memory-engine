@@ -127,23 +127,28 @@ public class MediaObjectStorageService {
         return props.getBucket() == null ? "" : props.getBucket().trim();
     }
 
+    /**
+     * Generates an opaque, non-identifying object key for encrypted R2 blobs.
+     * Never leaks userId, memoryId, or original filenames into bucket listings or URLs.
+     */
     public String buildObjectKey(String userId, Long memoryId, String safeFileName) {
-        String safeUser = (userId == null ? "anon" : userId).replaceAll("[^a-zA-Z0-9._-]", "_");
-        if (safeUser.length() > 80) safeUser = safeUser.substring(0, 80);
-        String name = (safeFileName == null || safeFileName.isBlank()) ? "attachment" : safeFileName;
-        name = name.replaceAll("[^a-zA-Z0-9._-]", "_");
-        if (name.length() > 120) name = name.substring(name.length() - 120);
-        return props.normalizedPrefix() + "/" + safeUser + "/" + memoryId + "/" + UUID.randomUUID() + "-" + name;
+        return props.normalizedPrefix() + "/" + UUID.randomUUID() + ".enc";
+    }
+
+    public static boolean isEncryptedObjectKey(String objectKey) {
+        return objectKey != null && objectKey.endsWith(".enc");
     }
 
     public StoredObject putObject(String objectKey, byte[] bytes, String contentType, String contentDisposition) {
         requireR2();
+        boolean encrypted = isEncryptedObjectKey(objectKey);
         PutObjectRequest req = PutObjectRequest.builder()
                 .bucket(getBucket())
                 .key(objectKey)
-                .contentType(contentType != null && !contentType.isBlank() ? contentType : "application/octet-stream")
+                .contentType(encrypted ? "application/octet-stream"
+                        : (contentType != null && !contentType.isBlank() ? contentType : "application/octet-stream"))
                 .contentLength((long) bytes.length)
-                .contentDisposition(contentDisposition)
+                .contentDisposition(encrypted ? "attachment" : contentDisposition)
                 .cacheControl("private, max-age=31536000, immutable")
                 .build();
 

@@ -19,7 +19,6 @@ import java.util.stream.Collectors;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class BrainXRayService {
 
     private static final int MAX_NODES = 500;
@@ -38,6 +37,20 @@ public class BrainXRayService {
             RelationshipType.SUPERSEDES);
 
     private final JdbcTemplate jdbcTemplate;
+    private final com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public BrainXRayService(
+            JdbcTemplate jdbcTemplate,
+            @org.springframework.beans.factory.annotation.Autowired(required = false)
+            com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto) {
+        this.jdbcTemplate = jdbcTemplate;
+        this.fieldCrypto = fieldCrypto;
+    }
+
+    public BrainXRayService(JdbcTemplate jdbcTemplate) {
+        this(jdbcTemplate, null);
+    }
 
     private final com.github.benmanes.caffeine.cache.Cache<String, XRaySnapshot> l1Cache =
             com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
@@ -102,9 +115,13 @@ public class BrainXRayService {
                     List<String> tags = (tagArr != null && tagArr.getArray() instanceof String[] arr)
                             ? Arrays.asList(arr)
                             : List.of();
+                    String rawTitle = rs.getString("title");
+                    String title = fieldCrypto != null
+                            ? fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_TITLE, rawTitle)
+                            : rawTitle;
                     return new NodeInfo(
                             rs.getLong("id"),
-                            rs.getString("title"),
+                            title,
                             rs.getInt("importance_score"),
                             segmentId,
                             rs.getDouble("activation_score"),
@@ -137,13 +154,20 @@ public class BrainXRayService {
                     ps.setInt(3, MAX_EDGES);
                     return ps;
                 },
-                (rs, rowNum) -> new EdgeInfo(
-                        rs.getLong("id"),
-                        rs.getLong("source_memory_id"),
-                        rs.getLong("target_memory_id"),
-                        RelationshipType.fromStringSafe(rs.getString("relationship_type")),
-                        rs.getBigDecimal("strength") != null ? rs.getBigDecimal("strength").doubleValue() : 0.7,
-                        rs.getString("reason") == null ? "" : rs.getString("reason")));
+                (rs, rowNum) -> {
+                    String rawReason = rs.getString("reason");
+                    String reason = rawReason == null ? ""
+                            : (fieldCrypto != null
+                                ? fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_REL_REASON, rawReason)
+                                : rawReason);
+                    return new EdgeInfo(
+                            rs.getLong("id"),
+                            rs.getLong("source_memory_id"),
+                            rs.getLong("target_memory_id"),
+                            RelationshipType.fromStringSafe(rs.getString("relationship_type")),
+                            rs.getBigDecimal("strength") != null ? rs.getBigDecimal("strength").doubleValue() : 0.7,
+                            reason == null ? "" : reason);
+                });
 
         return analyze(nodes, edges);
     }

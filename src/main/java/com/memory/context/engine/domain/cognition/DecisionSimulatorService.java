@@ -28,7 +28,6 @@ import java.util.stream.Collectors;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class DecisionSimulatorService {
 
     private static final int MAX_EVIDENCE_NOTES = 10;
@@ -41,6 +40,40 @@ public class DecisionSimulatorService {
     private final GeminiService geminiService;
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
+    private final com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public DecisionSimulatorService(
+            SearchStrategyFactory searchStrategyFactory,
+            SpreadingActivationEngine spreadingActivationEngine,
+            BrainXRayService brainXRayService,
+            BrainConsolidationService brainService,
+            GeminiService geminiService,
+            JdbcTemplate jdbcTemplate,
+            ObjectMapper objectMapper,
+            @org.springframework.beans.factory.annotation.Autowired(required = false)
+            com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto) {
+        this.searchStrategyFactory = searchStrategyFactory;
+        this.spreadingActivationEngine = spreadingActivationEngine;
+        this.brainXRayService = brainXRayService;
+        this.brainService = brainService;
+        this.geminiService = geminiService;
+        this.jdbcTemplate = jdbcTemplate;
+        this.objectMapper = objectMapper;
+        this.fieldCrypto = fieldCrypto;
+    }
+
+    public DecisionSimulatorService(
+            SearchStrategyFactory searchStrategyFactory,
+            SpreadingActivationEngine spreadingActivationEngine,
+            BrainXRayService brainXRayService,
+            BrainConsolidationService brainService,
+            GeminiService geminiService,
+            JdbcTemplate jdbcTemplate,
+            ObjectMapper objectMapper) {
+        this(searchStrategyFactory, spreadingActivationEngine, brainXRayService,
+                brainService, geminiService, jdbcTemplate, objectMapper, null);
+    }
 
     public DecisionSimulation simulate(String userId, DecisionRequest request) {
         long t0 = System.currentTimeMillis();
@@ -272,7 +305,7 @@ public class DecisionSimulatorService {
                     FROM memories m
                     WHERE m.user_id = ? AND m.archived = false %s AND m.id IN (%s)
                     """.formatted(segClause, placeholders);
-            notes.addAll(jdbcTemplate.query(sql, this::mapEvidenceRow, params.toArray()));
+            notes.addAll(jdbcTemplate.query(sql, (rs, rowNum) -> mapEvidenceRow(userId, rs, rowNum), params.toArray()));
         }
 
         if (notes.size() < 4) {
@@ -295,7 +328,7 @@ public class DecisionSimulatorService {
                     ORDER BY m.activation_score DESC, m.importance_score DESC, m.created_at DESC
                     LIMIT ?
                     """.formatted(segClause);
-            for (EvidenceNote n : jdbcTemplate.query(sql, this::mapEvidenceRow, params.toArray())) {
+            for (EvidenceNote n : jdbcTemplate.query(sql, (rs, rowNum) -> mapEvidenceRow(userId, rs, rowNum), params.toArray())) {
                 if (notes.stream().noneMatch(e -> e.id() == n.id())) {
                     notes.add(n);
                 }
@@ -311,17 +344,25 @@ public class DecisionSimulatorService {
         return map;
     }
 
-    private EvidenceNote mapEvidenceRow(java.sql.ResultSet rs, int rowNum) throws java.sql.SQLException {
+    private EvidenceNote mapEvidenceRow(String userId, java.sql.ResultSet rs, int rowNum) throws java.sql.SQLException {
         double out = rs.getDouble("avg_outcome");
         Double avgOutcome = rs.wasNull() ? null : Math.round(out * 10.0) / 10.0;
         long segRaw = rs.getLong("segment_id");
         Long segmentId = rs.wasNull() ? null : segRaw;
         java.sql.Array arr = rs.getArray("tags");
         List<String> tags = (arr != null && arr.getArray() instanceof String[] t) ? Arrays.asList(t) : List.of();
+        String rawTitle = rs.getString("title");
+        String rawContent = rs.getString("content");
+        String title = fieldCrypto != null
+                ? fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_TITLE, rawTitle)
+                : rawTitle;
+        String content = fieldCrypto != null
+                ? fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTENT, rawContent)
+                : rawContent;
         return new EvidenceNote(
                 rs.getLong("id"),
-                rs.getString("title"),
-                truncate(rs.getString("content"), MAX_CONTENT_SNIPPET),
+                title,
+                truncate(content, MAX_CONTENT_SNIPPET),
                 rs.getInt("importance_score"),
                 segmentId,
                 avgOutcome,

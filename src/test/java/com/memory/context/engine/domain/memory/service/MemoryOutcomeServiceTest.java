@@ -33,6 +33,8 @@ class MemoryOutcomeServiceTest {
     private JdbcTemplate jdbcTemplate;
     @Mock
     private com.memory.context.engine.infrastructure.cache.UserCacheEvictor userCacheEvictor;
+    @Mock
+    private com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto;
 
     @InjectMocks
     private MemoryOutcomeService outcomeService;
@@ -48,6 +50,8 @@ class MemoryOutcomeServiceTest {
                 new UsernamePasswordAuthenticationToken("alice", null, List.of()));
         Memory memory = Memory.builder().id(10L).userId("alice").title("Decision").content("Use HNSW").build();
         when(memoryRepository.findById(10L)).thenReturn(Optional.of(memory));
+        when(fieldCrypto.encrypt(eq("alice"), anyString(), eq("Worked great")))
+                .thenReturn("enc:v1:1:salt:iv:ct");
 
         outcomeService.recordFeedback(10L, 5, "Worked great");
 
@@ -55,7 +59,7 @@ class MemoryOutcomeServiceTest {
         verify(outcomeRepository).save(captor.capture());
         verify(userCacheEvictor).evictDiscoveryForUser("alice");
         assertEquals(5, captor.getValue().getSatisfactionScore());
-        assertEquals("Worked great", captor.getValue().getOutcomeSummary());
+        assertEquals("enc:v1:1:salt:iv:ct", captor.getValue().getOutcomeSummary());
         assertEquals(10L, captor.getValue().getMemory().getId());
     }
 

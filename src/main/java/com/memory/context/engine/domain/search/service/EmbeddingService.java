@@ -40,6 +40,7 @@ public class EmbeddingService {
     private final MemoryRepository memoryRepository;
     private final EmbeddingProvider embeddingProvider;
     private final StringRedisTemplate stringRedisTemplate;
+    private final com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto;
 
     private final Cache<String, float[]> l1QueryCache = Caffeine.newBuilder()
             .maximumSize(1000)
@@ -52,12 +53,23 @@ public class EmbeddingService {
             ApplicationEventPublisher eventPublisher,
             MemoryRepository memoryRepository,
             EmbeddingProvider embeddingProvider,
-            @Autowired(required = false) StringRedisTemplate stringRedisTemplate) {
+            @Autowired(required = false) StringRedisTemplate stringRedisTemplate,
+            @Autowired(required = false) com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto) {
         this.jdbcTemplate = jdbcTemplate;
         this.eventPublisher = eventPublisher;
         this.memoryRepository = memoryRepository;
         this.embeddingProvider = embeddingProvider;
         this.stringRedisTemplate = stringRedisTemplate;
+        this.fieldCrypto = fieldCrypto;
+    }
+
+    public EmbeddingService(
+            JdbcTemplate jdbcTemplate,
+            ApplicationEventPublisher eventPublisher,
+            MemoryRepository memoryRepository,
+            EmbeddingProvider embeddingProvider,
+            StringRedisTemplate stringRedisTemplate) {
+        this(jdbcTemplate, eventPublisher, memoryRepository, embeddingProvider, stringRedisTemplate, null);
     }
 
     public EmbeddingService(
@@ -65,7 +77,7 @@ public class EmbeddingService {
             ApplicationEventPublisher eventPublisher,
             MemoryRepository memoryRepository,
             EmbeddingProvider embeddingProvider) {
-        this(jdbcTemplate, eventPublisher, memoryRepository, embeddingProvider, null);
+        this(jdbcTemplate, eventPublisher, memoryRepository, embeddingProvider, null, null);
     }
 
     public Optional<float[]> embedQuery(String query) {
@@ -145,9 +157,16 @@ public class EmbeddingService {
             return false;
         }
 
-        String text = (memory.getTitle() == null ? "" : memory.getTitle())
-                + "\n\n"
-                + (memory.getContent() == null ? "" : memory.getContent());
+        String rawTitle = memory.getTitle() == null ? "" : memory.getTitle();
+        String rawContent = memory.getContent() == null ? "" : memory.getContent();
+        String ownerId = memory.getUserId() != null ? memory.getUserId() : userId;
+        String plainTitle = fieldCrypto != null
+                ? fieldCrypto.decrypt(ownerId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_TITLE, rawTitle)
+                : rawTitle;
+        String plainContent = fieldCrypto != null
+                ? fieldCrypto.decrypt(ownerId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTENT, rawContent)
+                : rawContent;
+        String text = (plainTitle == null ? "" : plainTitle) + "\n\n" + (plainContent == null ? "" : plainContent);
 
         Optional<float[]> maybeEmbedding = embeddingProvider.embedDocument(text);
         if (maybeEmbedding.isEmpty()) {

@@ -77,14 +77,17 @@ public class RedisConfig implements CachingConfigurer {
 
     @Bean
     @SuppressWarnings("deprecation")
-    public RedisTemplate<String, Object> redisTemplate(RedisConnectionFactory connectionFactory) {
+    public RedisTemplate<String, Object> redisTemplate(
+            RedisConnectionFactory connectionFactory,
+            com.memory.context.engine.domain.brain.crypto.EnvelopeCryptoService cryptoService) {
         RedisTemplate<String, Object> template = new RedisTemplate<>();
         template.setConnectionFactory(connectionFactory);
         template.setKeySerializer(new StringRedisSerializer());
         template.setHashKeySerializer(new StringRedisSerializer());
 
-        GenericJackson2JsonRedisSerializer serializer = new GenericJackson2JsonRedisSerializer(
-                createRedisObjectMapper());
+        EncryptedRedisSerializer serializer = new EncryptedRedisSerializer(
+                new GenericJackson2JsonRedisSerializer(createRedisObjectMapper()),
+                cryptoService);
 
         template.setValueSerializer(serializer);
         template.setHashValueSerializer(serializer);
@@ -94,9 +97,12 @@ public class RedisConfig implements CachingConfigurer {
 
     @Bean
     @SuppressWarnings("deprecation")
-    public CacheManager cacheManager(RedisConnectionFactory connectionFactory) {
-        GenericJackson2JsonRedisSerializer serializer = new GenericJackson2JsonRedisSerializer(
-                createRedisObjectMapper());
+    public CacheManager cacheManager(
+            RedisConnectionFactory connectionFactory,
+            com.memory.context.engine.domain.brain.crypto.EnvelopeCryptoService cryptoService) {
+        EncryptedRedisSerializer serializer = new EncryptedRedisSerializer(
+                new GenericJackson2JsonRedisSerializer(createRedisObjectMapper()),
+                cryptoService);
 
         RedisCacheConfiguration defaultConfig = RedisCacheConfiguration.defaultCacheConfig()
                 .entryTtl(Duration.ofMinutes(10))

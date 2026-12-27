@@ -55,6 +55,7 @@ public class AnswerSynthesisEngine {
     private final CognitiveRecallRouter recallRouter;
     private final SpreadingActivationEngine spreadingActivationEngine;
     private final CognitiveDynamicsService cognitiveDynamicsService;
+    private final com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto;
     private final JdbcTemplate jdbcTemplate;
     private final java.util.concurrent.Executor taskExecutor;
 
@@ -69,6 +70,7 @@ public class AnswerSynthesisEngine {
             CognitiveRecallRouter recallRouter,
             SpreadingActivationEngine spreadingActivationEngine,
             CognitiveDynamicsService cognitiveDynamicsService,
+            com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto,
             JdbcTemplate jdbcTemplate,
             @org.springframework.beans.factory.annotation.Qualifier("taskExecutor") java.util.concurrent.Executor taskExecutor) {
         this.memoryRepository = memoryRepository;
@@ -81,6 +83,7 @@ public class AnswerSynthesisEngine {
         this.recallRouter = recallRouter;
         this.spreadingActivationEngine = spreadingActivationEngine;
         this.cognitiveDynamicsService = cognitiveDynamicsService;
+        this.fieldCrypto = fieldCrypto;
         this.jdbcTemplate = jdbcTemplate;
         this.taskExecutor = taskExecutor;
     }
@@ -230,8 +233,8 @@ public class AnswerSynthesisEngine {
                 if (ctx.directMemories.isEmpty()) {
                     String emptyReply = "Nothing really comes to mind for that in your notes yet.";
                     persistTurnSafe(userId, threadId, question, emptyReply, intent.name(), 0);
-                    log.info("ASK_STREAM_EMPTY user={} intent={} query='{}' retrieveMs={}",
-                            userId, intent, truncate(retrievalQuery, 80), ctx.retrieveMs);
+                    log.info("ASK_STREAM_EMPTY user={} intent={} qLen={} retrieveMs={}",
+                            userId, intent, retrievalQuery == null ? 0 : retrievalQuery.length(), ctx.retrieveMs);
                     sendEvent(emitter, "delta", Map.of("text", emptyReply));
                     sendEvent(emitter, "done", Map.of(
                             "cacheStatus", "EMPTY",
@@ -434,16 +437,20 @@ public class AnswerSynthesisEngine {
             relatedIds.add(nb.getId());
             recalledIds.add(nb.getId());
 
+            String nbTitle = fieldCrypto.decrypt(userId,
+                    com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_TITLE, nb.getTitle());
+            String nbContent = fieldCrypto.decrypt(userId,
+                    com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTENT, nb.getContent());
             String reasonPart = (an.reason() != null && !an.reason().isBlank())
                     ? " — \"" + an.reason() + "\""
                     : "";
-            String content = truncate(nb.getContent(), 850);
+            String content = truncate(nbContent, 850);
             String block = "[%d] (Activated via %s%s) Title: %s\n%s"
-                    .formatted(idx++, an.edgeType(), reasonPart, nb.getTitle(), content);
+                    .formatted(idx++, an.edgeType(), reasonPart, nbTitle, content);
             if (totalChars + block.length() <= MAX_TOTAL_CONTEXT_CHARS) {
                 promptContexts.add(block);
                 totalChars += block.length();
-                sources.add(new SourceReference(nb.getId(), nb.getTitle(),
+                sources.add(new SourceReference(nb.getId(), nbTitle,
                         Math.min(1.0, Math.round(an.activationScore() * 200.0) / 100.0)));
             }
         }
@@ -506,8 +513,8 @@ public class AnswerSynthesisEngine {
                     : List.of();
             return SearchResult.builder()
                     .id(rs.getLong("id"))
-                    .title(rs.getString("title"))
-                    .content(rs.getString("content"))
+                    .title(fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_TITLE, rs.getString("title")))
+                    .content(fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTENT, rs.getString("content")))
                     .similarityScore(score)
                     .importanceScore(imp)
                     .avgOutcome(avgOutcome)
@@ -641,8 +648,8 @@ public class AnswerSynthesisEngine {
             tags.add(0, epochLabel + (dateTag.isEmpty() ? "" : " " + dateTag));
             return SearchResult.builder()
                     .id(rs.getLong("id"))
-                    .title(rs.getString("title"))
-                    .content(rs.getString("content"))
+                    .title(fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_TITLE, rs.getString("title")))
+                    .content(fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTENT, rs.getString("content")))
                     .similarityScore(0.75)
                     .importanceScore(rs.getInt("importance_score"))
                     .avgOutcome(avgOutcome)

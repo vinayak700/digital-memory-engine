@@ -458,7 +458,7 @@ public class GeminiService {
         }
         // Keep base64 payload comfortably under Gemini inline limit (~12MB raw)
         if (bytes.length > 10 * 1024 * 1024) {
-            log.info("Skipping inline Gemini extraction for oversized media={} ({} bytes)", fileName, bytes.length);
+            log.info("Skipping inline Gemini extraction for oversized media type={} ({} bytes)", mediaType, bytes.length);
             return MediaExtraction.empty();
         }
 

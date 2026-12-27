@@ -32,6 +32,7 @@ public class SearchService {
 
     private final SearchStrategyFactory searchStrategyFactory;
     private final JdbcTemplate jdbcTemplate;
+    private final com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto;
 
     private final Cache<String, List<SearchResult>> l1Cache = Caffeine.newBuilder()
             .maximumSize(1000)
@@ -43,13 +44,13 @@ public class SearchService {
 
     @Cacheable(
             value = CacheNames.SEARCH,
-            key = "'user:' + #root.target.getCurrentUser() + ':q:' + (#request.query == null ? '' : #request.query.trim().toLowerCase(T(java.util.Locale).ROOT)) + ':l:' + T(java.lang.Math).max(1, T(java.lang.Math).min(#request.limit, 50)) + ':t:' + (#request.similarityThreshold == null ? 0.0 : #request.similarityThreshold)")
+            key = "'user:' + #root.target.getCurrentUser() + ':qh:' + T(com.memory.context.engine.domain.search.service.SearchService).hashQueryKey(#request.query) + ':l:' + T(java.lang.Math).max(1, T(java.lang.Math).min(#request.limit, 50)) + ':t:' + (#request.similarityThreshold == null ? 0.0 : #request.similarityThreshold)")
     public List<SearchResult> search(SearchRequest request) {
         String userId = getCurrentUser();
-        String normQ = request.getQuery() == null ? "" : request.getQuery().trim().toLowerCase(java.util.Locale.ROOT);
+        String queryHash = hashQueryKey(request.getQuery());
         int boundedLimit = Math.max(1, Math.min(request.getLimit(), 50));
         double normThreshold = request.getSimilarityThreshold() == null ? 0.0 : request.getSimilarityThreshold();
-        String key = "user:" + userId + ":q:" + normQ + ":l:" + boundedLimit + ":t:" + normThreshold;
+        String key = "user:" + userId + ":qh:" + queryHash + ":l:" + boundedLimit + ":t:" + normThreshold;
 
         List<SearchResult> l1Hit = l1Cache.getIfPresent(key);
         if (l1Hit != null) {
@@ -63,7 +64,8 @@ public class SearchService {
             return existing.join();
         }
         try {
-            log.debug("Searching memories for user: {}, query: '{}'", userId, request.getQuery());
+            int qLen = request.getQuery() == null ? 0 : request.getQuery().length();
+            log.debug("Searching memories for user={}, qLen={}, limit={}", userId, qLen, boundedLimit);
             List<SearchResult> res = new java.util.ArrayList<>(
                     searchStrategyFactory.getDefaultStrategy().search(request, userId));
             l1Cache.put(key, res);
@@ -105,13 +107,24 @@ public class SearchService {
                         ORDER BY m2.embedding <=> m1.embedding ASC
                         LIMIT ?
                         """,
-                (rs, rowNum) -> SearchResult.builder()
+                        (rs, rowNum) -> SearchResult.builder()
                         .id(rs.getLong("id"))
-                        .title(rs.getString("title"))
-                        .content(rs.getString("content"))
+                        .title(fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_TITLE, rs.getString("title")))
+                        .content(fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTENT, rs.getString("content")))
                         .similarityScore(rs.getDouble("similarity"))
                         .build(),
                 userId, memoryId, userId, Math.max(1, Math.min(limit, 50)));
+    }
+
+    public static String hashQueryKey(String rawQuery) {
+        String norm = rawQuery == null ? "" : rawQuery.trim().toLowerCase(java.util.Locale.ROOT);
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(norm.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(digest).substring(0, 24);
+        } catch (Exception e) {
+            return Integer.toHexString(norm.hashCode());
+        }
     }
 
     public String getCurrentUser() {

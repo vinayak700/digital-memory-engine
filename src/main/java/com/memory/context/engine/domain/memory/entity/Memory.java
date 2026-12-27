@@ -93,6 +93,10 @@ public class Memory {
     @Builder.Default
     private double salienceWeight = 1.0;
 
+    @Column(name = "search_tokens", columnDefinition = "text[]")
+    @JdbcTypeCode(SqlTypes.ARRAY)
+    private String[] searchTokens;
+
     @Column(name = "created_at", updatable = false)
     private Instant createdAt;
 
