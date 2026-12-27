@@ -68,6 +68,31 @@ public class MediaService {
     }
 
     /**
+     * Convenience wrapper for saving in-memory bytes (e.g. voice command audio or pinned screen capture)
+     * through the exact same ChunkedMediaCipher + opaque R2 .enc upload pipeline.
+     */
+    public MediaDto uploadRawBytes(Long memoryId, byte[] bytes, String fileName, String mimeType) {
+        if (bytes == null || bytes.length == 0) {
+            throw new IllegalArgumentException("Media payload is empty");
+        }
+        String safeName = (fileName == null || fileName.isBlank()) ? "capture.bin" : fileName;
+        String safeMime = (mimeType == null || mimeType.isBlank()) ? "application/octet-stream" : mimeType;
+        MultipartFile adapted = new MultipartFile() {
+            @Override public String getName() { return "file"; }
+            @Override public String getOriginalFilename() { return safeName; }
+            @Override public String getContentType() { return safeMime; }
+            @Override public boolean isEmpty() { return bytes.length == 0; }
+            @Override public long getSize() { return bytes.length; }
+            @Override public byte[] getBytes() { return bytes; }
+            @Override public java.io.InputStream getInputStream() { return new java.io.ByteArrayInputStream(bytes); }
+            @Override public void transferTo(java.io.File dest) throws java.io.IOException {
+                java.nio.file.Files.write(dest.toPath(), bytes);
+            }
+        };
+        return uploadMedia(memoryId, adapted, null, null, null);
+    }
+
+    /**
      * Uploads one or more mixed media files WITHOUT holding a DB connection open
      * during external Gemini multimodal HTTP calls (prevents HikariCP pool starvation).
      */

@@ -553,6 +553,23 @@ public class MemoryService {
         return memory;
     }
 
+    @Transactional
+    public void reopenOpenLoop(Long memoryId) {
+        Memory target = loadAndAuthorize(memoryId);
+        String userId = currentUser();
+        if (target.getTopics() != null && !target.getTopics().isEmpty()) {
+            Set<Topic> updated = new HashSet<>();
+            for (Topic t : target.getTopics()) {
+                if (t.getName() == null || !"resolved".equalsIgnoreCase(t.getName().trim())) {
+                    updated.add(t);
+                }
+            }
+            target.setTopics(updated);
+            memoryRepository.save(target);
+        }
+        evictUserCaches(userId, memoryId);
+    }
+
     public String currentUser() {
         return SecurityContextHolder.getContext().getAuthentication().getName();
     }

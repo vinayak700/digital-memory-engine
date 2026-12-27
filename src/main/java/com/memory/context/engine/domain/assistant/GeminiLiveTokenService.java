@@ -1,0 +1,221 @@
+package com.memory.context.engine.domain.assistant;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.MediaType;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestClient;
+
+import java.net.http.HttpClient;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Mints short-lived, single-use ephemeral Gemini Live API auth tokens so browsers connect
+ * DIRECTLY to Gemini's BidiGenerateContentConstrained WebSocket with:
+ * - Zero master API key exposure on client
+ * - Zero media proxy bottleneck on Render
+ * - Full Second-Brain function-calling tools bound at token creation time
+ * - Graceful automatic fallback signaling when Live API is unavailable
+ */
+@Slf4j
+@Service
+public class GeminiLiveTokenService {
+
+    private static final String AUTH_TOKENS_URL = "https://generativelanguage.googleapis.com/v1beta/auth_tokens";
+    private static final String WS_BASE =
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=";
+
+    private static final Set<String> ALLOWED_VOICES = Set.of("Aoede", "Charon", "Fenrir", "Kore", "Puck", "Zephyr");
+
+    private final boolean liveEnabled;
+    private final String apiKey;
+    private final String defaultModel;
+    private final String defaultVoice;
+    private final com.fasterxml.jackson.databind.ObjectMapper objectMapper;
+    private final RestClient restClient;
+
+    public GeminiLiveTokenService(
+            com.fasterxml.jackson.databind.ObjectMapper objectMapper,
+            @Value("${gemini.live.enabled:true}") boolean liveEnabled,
+            @Value("${gemini.api.key:}") String apiKey,
+            @Value("${gemini.live.model:models/gemini-2.5-flash-native-audio-latest}") String defaultModel,
+            @Value("${gemini.live.voice:Aoede}") String defaultVoice) {
+        this.objectMapper = objectMapper;
+        this.liveEnabled = liveEnabled;
+        this.apiKey = apiKey;
+        this.defaultModel = defaultModel;
+        this.defaultVoice = defaultVoice;
+
+        HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(4))
+                .build();
+        JdkClientHttpRequestFactory rf = new JdkClientHttpRequestFactory(client);
+        rf.setReadTimeout(Duration.ofSeconds(10));
+        this.restClient = RestClient.builder().requestFactory(rf).build();
+    }
+
+    public AssistantModels.LiveTokenResponse mintToken(String displayName, String timezone, String requestedVoice) {
+        String voice = (requestedVoice != null && ALLOWED_VOICES.contains(requestedVoice.trim()))
+                ? requestedVoice.trim()
+                : (ALLOWED_VOICES.contains(defaultVoice) ? defaultVoice : "Aoede");
+        String systemInstruction = buildLiveSystemInstruction(displayName, timezone);
+
+        if (!liveEnabled) {
+            return fallback(voice, systemInstruction, "Gemini Live mode is disabled on this server.");
+        }
+        if (apiKey == null || apiKey.isBlank()) {
+            return fallback(voice, systemInstruction, "GEMINI_API_KEY is not configured.");
+        }
+
+        Instant now = Instant.now();
+        Instant newSessionExpire = now.plus(2, ChronoUnit.MINUTES);
+        Instant expireTime = now.plus(20, ChronoUnit.MINUTES);
+
+        Map<String, Object> setup = new LinkedHashMap<>();
+        setup.put("model", defaultModel);
+        setup.put("generationConfig", Map.of(
+                "responseModalities", List.of("AUDIO"),
+                "speechConfig", Map.of(
+                        "voiceConfig", Map.of(
+                                "prebuiltVoiceConfig", Map.of("voiceName", voice)))));
+        setup.put("systemInstruction", Map.of(
+                "parts", List.of(Map.of("text", systemInstruction))));
+        setup.put("tools", List.of(Map.of("functionDeclarations", buildToolDeclarations())));
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("uses", 1);
+        payload.put("expireTime", expireTime.toString());
+        payload.put("newSessionExpireTime", newSessionExpire.toString());
+        payload.put("bidiGenerateContentSetup", setup);
+
+        try {
+            String respStr = restClient.post()
+                    .uri(AUTH_TOKENS_URL)
+                    .header("x-goog-api-key", apiKey)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(payload)
+                    .retrieve()
+                    .body(String.class);
+
+            JsonNode resp = (respStr == null || respStr.isBlank()) ? null : objectMapper.readTree(respStr);
+            String tokenName = resp != null ? resp.path("name").asText("") : "";
+            if (tokenName.isBlank()) {
+                log.warn("Gemini auth_tokens response missing token name");
+                return fallback(voice, systemInstruction, "Could not mint live session token.");
+            }
+
+            return new AssistantModels.LiveTokenResponse(
+                    "live",
+                    tokenName,
+                    WS_BASE + tokenName,
+                    defaultModel,
+                    voice,
+                    expireTime,
+                    systemInstruction,
+                    null);
+        } catch (Exception ex) {
+            log.warn("Gemini Live ephemeral token mint failed: {}", ex.getMessage());
+            return fallback(voice, systemInstruction, "Live voice connection unavailable — using fast turn-by-turn mode.");
+        }
+    }
+
+    private AssistantModels.LiveTokenResponse fallback(String voice, String systemInstruction, String reason) {
+        return new AssistantModels.LiveTokenResponse(
+                "fallback", null, null, null, voice, Instant.now().plus(20, ChronoUnit.MINUTES),
+                systemInstruction, reason);
+    }
+
+    private String buildLiveSystemInstruction(String displayName, String timezone) {
+        String name = (displayName == null || displayName.isBlank()) ? "there" : displayName.trim();
+        String tz = (timezone == null || timezone.isBlank()) ? "UTC" : timezone.trim();
+        return """
+                You are Memory Engine Live — a sharp, warm, concise voice companion for %s's private encrypted Second Brain (timezone: %s).
+                Speak naturally like a brilliant thought partner: short conversational replies (1-3 sentences unless asked to go deep), zero markdown, zero robotic filler.
+                You have real tools connected to %s's encrypted memory graph:
+                - Use `get_recent_briefing` whenever asked what they saved today/yesterday/this week or for a news-style recap.
+                - Use `search_memories` or `ask_brain_deep` whenever answering questions about their past notes, projects, incidents, or ideas. NEVER fabricate memories.
+                - Use `create_memory` whenever asked to remember/note/save something.
+                - Use `pin_screen_note` when the user asks you to save what is currently on their shared screen.
+                - Use `resolve_open_loop` when they say a pending task or open loop is done.
+                - Use `simulate_decision` when they want help weighing an important choice.
+                When the user shares their screen, observe accurately, point out concrete details (errors, diagrams, metrics, UI issues), and stay direct.
+                Never claim you deleted their account or modified security keys — those require manual UI confirmation.
+                """.formatted(name, tz, name);
+    }
+
+    private List<Map<String, Object>> buildToolDeclarations() {
+        return List.of(
+                Map.of(
+                        "name", "create_memory",
+                        "description", "Save a new encrypted memory note in the user's Second Brain.",
+                        "parameters", Map.of(
+                                "type", "OBJECT",
+                                "properties", Map.of(
+                                        "title", Map.of("type", "STRING", "description", "Short 3-8 word title"),
+                                        "content", Map.of("type", "STRING", "description", "Clean factual memory text"),
+                                        "tags", Map.of("type", "ARRAY", "items", Map.of("type", "STRING"), "description", "1-4 lowercase tags"),
+                                        "importanceScore", Map.of("type", "INTEGER", "description", "1 to 10 importance score")),
+                                "required", List.of("title", "content"))),
+                Map.of(
+                        "name", "get_recent_briefing",
+                        "description", "Fetch the user's latest saved memories for a news-style recap.",
+                        "parameters", Map.of(
+                                "type", "OBJECT",
+                                "properties", Map.of(
+                                        "window", Map.of("type", "STRING", "description", "today, yesterday, week, or latest"),
+                                        "limit", Map.of("type", "INTEGER", "description", "Number of memories, 1-10")),
+                                "required", List.of("window"))),
+                Map.of(
+                        "name", "search_memories",
+                        "description", "Hybrid encrypted blind-index + semantic vector search across user memories.",
+                        "parameters", Map.of(
+                                "type", "OBJECT",
+                                "properties", Map.of(
+                                        "query", Map.of("type", "STRING", "description", "Search query"),
+                                        "limit", Map.of("type", "INTEGER", "description", "Max results 1-8")),
+                                "required", List.of("query"))),
+                Map.of(
+                        "name", "ask_brain_deep",
+                        "description", "Run deep GraphRAG + spreading activation synthesis over the user's brain to answer a complex question.",
+                        "parameters", Map.of(
+                                "type", "OBJECT",
+                                "properties", Map.of(
+                                        "question", Map.of("type", "STRING", "description", "Full question to answer from memories")),
+                                "required", List.of("question"))),
+                Map.of(
+                        "name", "resolve_open_loop",
+                        "description", "Mark a pending open loop or unfinished commitment as resolved.",
+                        "parameters", Map.of(
+                                "type", "OBJECT",
+                                "properties", Map.of(
+                                        "query", Map.of("type", "STRING", "description", "Keywords identifying the open loop"),
+                                        "note", Map.of("type", "STRING", "description", "Optional short resolution note")),
+                                "required", List.of("query"))),
+                Map.of(
+                        "name", "simulate_decision",
+                        "description", "Analyze a choice using the user's Personal Brain Model, past outcomes, and contradictions.",
+                        "parameters", Map.of(
+                                "type", "OBJECT",
+                                "properties", Map.of(
+                                        "decision", Map.of("type", "STRING", "description", "Decision statement or question")),
+                                "required", List.of("decision"))),
+                Map.of(
+                        "name", "pin_screen_note",
+                        "description", "Save a memory summarizing what is currently visible on the user's shared screen. The client attaches the encrypted screenshot automatically.",
+                        "parameters", Map.of(
+                                "type", "OBJECT",
+                                "properties", Map.of(
+                                        "title", Map.of("type", "STRING", "description", "Short title for the captured screen"),
+                                        "observation", Map.of("type", "STRING", "description", "Detailed factual observation from the screen"),
+                                        "tags", Map.of("type", "ARRAY", "items", Map.of("type", "STRING"))),
+                                "required", List.of("title", "observation"))));
+    }
+}
