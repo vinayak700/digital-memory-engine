@@ -26,8 +26,9 @@ public class MediaController {
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "durationSec", required = false) Integer durationSec,
             @RequestParam(value = "width", required = false) Integer width,
-            @RequestParam(value = "height", required = false) Integer height) {
-        MediaService.MediaDto dto = mediaService.uploadMedia(memoryId, file, durationSec, width, height);
+            @RequestParam(value = "height", required = false) Integer height,
+            @RequestParam(value = "skipAiExtract", required = false, defaultValue = "false") boolean skipAiExtract) {
+        MediaService.MediaDto dto = mediaService.uploadMedia(memoryId, file, durationSec, width, height, skipAiExtract);
         return ResponseEntity.status(HttpStatus.CREATED).body(dto);
     }
 

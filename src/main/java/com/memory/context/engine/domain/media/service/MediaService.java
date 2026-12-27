@@ -58,12 +58,23 @@ public class MediaService {
             Integer durationSec,
             Integer width,
             Integer height) {
+        return uploadMedia(memoryId, file, durationSec, width, height, false);
+    }
+
+    public MediaDto uploadMedia(
+            Long memoryId,
+            MultipartFile file,
+            Integer durationSec,
+            Integer width,
+            Integer height,
+            boolean skipAiExtract) {
         List<MediaDto> res = uploadMediaBatch(
                 memoryId,
                 List.of(file),
                 durationSec != null ? List.of(durationSec) : null,
                 width != null ? List.of(width) : null,
-                height != null ? List.of(height) : null);
+                height != null ? List.of(height) : null,
+                skipAiExtract);
         return res.get(0);
     }
 
@@ -89,7 +100,7 @@ public class MediaService {
                 java.nio.file.Files.write(dest.toPath(), bytes);
             }
         };
-        return uploadMedia(memoryId, adapted, null, null, null);
+        return uploadMedia(memoryId, adapted, null, null, null, false);
     }
 
     /**
@@ -102,6 +113,16 @@ public class MediaService {
             List<Integer> durations,
             List<Integer> widths,
             List<Integer> heights) {
+        return uploadMediaBatch(memoryId, files, durations, widths, heights, false);
+    }
+
+    public List<MediaDto> uploadMediaBatch(
+            Long memoryId,
+            List<MultipartFile> files,
+            List<Integer> durations,
+            List<Integer> widths,
+            List<Integer> heights,
+            boolean skipAiExtract) {
         if (files == null || files.isEmpty()) {
             throw new IllegalArgumentException("At least one file is required");
         }
@@ -161,7 +182,9 @@ public class MediaService {
                     throw new IllegalArgumentException("Could not read uploaded file: " + fileName);
                 }
 
-                ExtractionPreview extraction = runExtraction(bytes, mimeType, mediaType, fileName);
+                ExtractionPreview extraction = skipAiExtract
+                        ? new ExtractionPreview(fileName, mediaType, mimeType, "", "", false)
+                        : runExtraction(bytes, mimeType, mediaType, fileName);
                 Integer durationSec = (durations != null && i < durations.size()) ? durations.get(i) : null;
                 Integer width = (widths != null && i < widths.size()) ? widths.get(i) : null;
                 Integer height = (heights != null && i < heights.size()) ? heights.get(i) : null;

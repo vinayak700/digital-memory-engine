@@ -46,7 +46,7 @@ public class GeminiLiveTokenService {
             com.fasterxml.jackson.databind.ObjectMapper objectMapper,
             @Value("${gemini.live.enabled:true}") boolean liveEnabled,
             @Value("${gemini.api.key:}") String apiKey,
-            @Value("${gemini.live.model:models/gemini-2.5-flash-native-audio-latest}") String defaultModel,
+            @Value("${gemini.live.model:models/gemini-3.8-live}") String defaultModel,
             @Value("${gemini.live.voice:Aoede}") String defaultVoice) {
         this.objectMapper = objectMapper;
         this.liveEnabled = liveEnabled;
@@ -86,6 +86,13 @@ public class GeminiLiveTokenService {
                 "speechConfig", Map.of(
                         "voiceConfig", Map.of(
                                 "prebuiltVoiceConfig", Map.of("voiceName", voice)))));
+        // Snappy end-of-speech detection kills multi-second dead air after the user stops speaking
+        setup.put("realtimeInputConfig", Map.of(
+                "automaticActivityDetection", Map.of(
+                        "endOfSpeechSensitivity", "END_SENSITIVITY_HIGH",
+                        "silenceDurationMs", 450)));
+        setup.put("inputAudioTranscription", Map.of());
+        setup.put("outputAudioTranscription", Map.of());
         setup.put("systemInstruction", Map.of(
                 "parts", List.of(Map.of("text", systemInstruction))));
         setup.put("tools", List.of(Map.of("functionDeclarations", buildToolDeclarations())));
