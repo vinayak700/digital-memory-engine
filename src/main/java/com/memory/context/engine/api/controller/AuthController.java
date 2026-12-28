@@ -74,6 +74,17 @@ public class AuthController {
     @Value("${app.auth.expose-dev-reset-token:false}")
     private boolean exposeDevResetToken;
 
+    @Value("${app.auth.max-devices:2}")
+    private int maxDevices;
+
+    private record PendingSessionChallenge(Long userId, boolean rememberMe) {}
+
+    private final com.github.benmanes.caffeine.cache.Cache<String, PendingSessionChallenge> sessionLimitChallenges =
+            com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
+                    .maximumSize(5_000)
+                    .expireAfterWrite(Duration.ofMinutes(5))
+                    .build();
+
     @GetMapping("/google/config")
     public ResponseEntity<Map<String, Object>> googleConfig() {
         return ResponseEntity.ok(Map.of(
@@ -142,7 +153,12 @@ public class AuthController {
             user = userRepository.save(user);
             userDetailsService.evict(user);
 
-            AuthResponse auth = issueSession(user, request == null || !Boolean.FALSE.equals(request.getRememberMe()), httpRequest, response);
+            boolean rememberMe = request == null || !Boolean.FALSE.equals(request.getRememberMe());
+            ResponseEntity<?> limitResp = checkDeviceLimit(user, rememberMe);
+            if (limitResp != null) {
+                return limitResp;
+            }
+            AuthResponse auth = issueSession(user, rememberMe, httpRequest, response);
             log.info("Google auth succeeded: username={} isNew={}", user.getUsername(), isNew);
             return ResponseEntity.status(isNew ? HttpStatus.CREATED : HttpStatus.OK).body(auth);
         } catch (IllegalArgumentException ex) {
@@ -324,13 +340,26 @@ public class AuthController {
         userDetailsService.evict(user);
 
         boolean rememberMe = request.getRememberMe() == null || request.getRememberMe();
+        ResponseEntity<?> limitResp = checkDeviceLimit(user, rememberMe);
+        if (limitResp != null) {
+            return limitResp;
+        }
         return ResponseEntity.ok(issueSession(user, rememberMe, httpRequest, response));
     }
 
     @PostMapping("/refresh")
     @Transactional
-    public ResponseEntity<?> refresh(HttpServletRequest request, HttpServletResponse response) {
+    public ResponseEntity<?> refresh(
+            @RequestBody(required = false) Map<String, String> body,
+            HttpServletRequest request,
+            HttpServletResponse response) {
         String rawRefresh = extractRefreshCookie(request);
+        if ((rawRefresh == null || rawRefresh.isBlank()) && body != null) {
+            String fromBody = body.get("refreshToken");
+            if (fromBody != null && !fromBody.isBlank()) {
+                rawRefresh = fromBody.trim();
+            }
+        }
         if (rawRefresh == null) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("message", "Missing refresh token"));
@@ -386,8 +415,17 @@ public class AuthController {
 
     @PostMapping("/logout")
     @Transactional
-    public ResponseEntity<Map<String, String>> logout(HttpServletRequest request, HttpServletResponse response) {
+    public ResponseEntity<Map<String, String>> logout(
+            @RequestBody(required = false) Map<String, String> body,
+            HttpServletRequest request,
+            HttpServletResponse response) {
         String rawRefresh = extractRefreshCookie(request);
+        if ((rawRefresh == null || rawRefresh.isBlank()) && body != null) {
+            String fromBody = body.get("refreshToken");
+            if (fromBody != null && !fromBody.isBlank()) {
+                rawRefresh = fromBody.trim();
+            }
+        }
         if (rawRefresh != null) {
             refreshTokenRepository.findByTokenHash(sha256(rawRefresh)).ifPresent(rt -> {
                 rt.setRevokedAt(Instant.now());
@@ -648,10 +686,102 @@ public class AuthController {
 
         return AuthResponse.builder()
                 .accessToken(accessToken)
+                .refreshToken(refreshToken)
                 .tokenType("Bearer")
                 .expiresIn(jwtService.getAccessTokenExpiresInSeconds())
                 .user(UserDto.from(user))
                 .build();
+    }
+
+    private ResponseEntity<?> checkDeviceLimit(User user, boolean rememberMe) {
+        if (maxDevices <= 0) {
+            return null;
+        }
+        List<RefreshToken> active = refreshTokenRepository
+                .findByUserIdAndRevokedAtIsNullAndExpiresAtAfterOrderByCreatedAtDesc(user.getId(), Instant.now());
+        if (active.size() < maxDevices) {
+            return null;
+        }
+        String challengeToken = UUID.randomUUID().toString() + "-" + Long.toHexString(secureRandom.nextLong());
+        sessionLimitChallenges.put(challengeToken, new PendingSessionChallenge(user.getId(), rememberMe));
+
+        List<SessionDto> sessionDtos = active.stream()
+                .map(rt -> SessionDto.builder()
+                        .id(rt.getId())
+                        .deviceInfo(rt.getDeviceInfo() != null ? rt.getDeviceInfo() : "Unknown device")
+                        .ipAddress(rt.getIpAddress())
+                        .createdAt(rt.getCreatedAt())
+                        .expiresAt(rt.getExpiresAt())
+                        .current(false)
+                        .build())
+                .toList();
+
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                "code", "SESSION_LIMIT_REACHED",
+                "message", "You are already signed in on " + active.size() + " devices (limit: " + maxDevices + "). Sign out of one device to continue.",
+                "maxSessions", maxDevices,
+                "challengeToken", challengeToken,
+                "sessions", sessionDtos));
+    }
+
+    @PostMapping("/sessions/resolve-limit")
+    @Transactional
+    public ResponseEntity<?> resolveSessionLimit(
+            @RequestBody ResolveSessionLimitRequest req,
+            HttpServletRequest httpRequest,
+            HttpServletResponse response) {
+        if (req == null || req.getChallengeToken() == null || req.getChallengeToken().isBlank()
+                || req.getRevokeSessionId() == null) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("message", "Choose a device to sign out before continuing."));
+        }
+        PendingSessionChallenge challenge = sessionLimitChallenges.getIfPresent(req.getChallengeToken().trim());
+        if (challenge == null) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(Map.of("message", "This sign-in check expired. Please sign in again."));
+        }
+        RefreshToken target = refreshTokenRepository.findById(req.getRevokeSessionId()).orElse(null);
+        if (target == null || !target.getUserId().equals(challenge.userId()) || target.getRevokedAt() != null) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("message", "Selected session is no longer active."));
+        }
+
+        target.setRevokedAt(Instant.now());
+        refreshTokenRepository.save(target);
+
+        User user = userRepository.findById(challenge.userId()).orElse(null);
+        if (user == null || !user.isEnabled()) {
+            sessionLimitChallenges.invalidate(req.getChallengeToken().trim());
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(Map.of("message", "Account not found or disabled."));
+        }
+
+        // If user previously had > maxDevices legacy sessions, keep prompting until under limit
+        List<RefreshToken> remaining = refreshTokenRepository
+                .findByUserIdAndRevokedAtIsNullAndExpiresAtAfterOrderByCreatedAtDesc(user.getId(), Instant.now());
+        if (remaining.size() >= maxDevices) {
+            List<SessionDto> sessionDtos = remaining.stream()
+                    .map(rt -> SessionDto.builder()
+                            .id(rt.getId())
+                            .deviceInfo(rt.getDeviceInfo() != null ? rt.getDeviceInfo() : "Unknown device")
+                            .ipAddress(rt.getIpAddress())
+                            .createdAt(rt.getCreatedAt())
+                            .expiresAt(rt.getExpiresAt())
+                            .current(false)
+                            .build())
+                    .toList();
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                    "code", "SESSION_LIMIT_REACHED",
+                    "message", "Please sign out of " + (remaining.size() - maxDevices + 1) + " more device(s) to continue.",
+                    "maxSessions", maxDevices,
+                    "challengeToken", req.getChallengeToken().trim(),
+                    "sessions", sessionDtos));
+        }
+
+        sessionLimitChallenges.invalidate(req.getChallengeToken().trim());
+        user.setLastLoginAt(Instant.now());
+        userRepository.save(user);
+        return ResponseEntity.ok(issueSession(user, challenge.rememberMe(), httpRequest, response));
     }
 
     private String validateStrongPassword(String password, String username, String email) {
@@ -841,9 +971,16 @@ public class AuthController {
     @AllArgsConstructor
     public static class AuthResponse {
         private String accessToken;
+        private String refreshToken;
         private String tokenType;
         private long expiresIn;
         private UserDto user;
+    }
+
+    @Data
+    public static class ResolveSessionLimitRequest {
+        private String challengeToken;
+        private Long revokeSessionId;
     }
 
     @Data

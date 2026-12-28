@@ -71,7 +71,8 @@ public class SecurityConfig {
                                 "/api/v1/auth/refresh",
                                 "/api/v1/auth/logout",
                                 "/api/v1/auth/forgot-password",
-                                "/api/v1/auth/reset-password")
+                                "/api/v1/auth/reset-password",
+                                "/api/v1/auth/sessions/resolve-limit")
                         .permitAll()
                         .requestMatchers("/api/v1/system/**", "/actuator/metrics/**").hasRole("ADMIN")
                         .requestMatchers("/api/v1/auth/**").authenticated()
