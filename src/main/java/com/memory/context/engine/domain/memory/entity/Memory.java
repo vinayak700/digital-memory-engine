@@ -97,6 +97,10 @@ public class Memory {
     @JdbcTypeCode(SqlTypes.ARRAY)
     private String[] searchTokens;
 
+    @Column(name = "adaptive_weight", nullable = false)
+    @Builder.Default
+    private double adaptiveWeight = 1.0;
+
     @Column(name = "created_at", updatable = false)
     private Instant createdAt;
 

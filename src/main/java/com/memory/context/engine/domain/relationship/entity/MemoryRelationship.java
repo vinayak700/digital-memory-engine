@@ -53,6 +53,10 @@ public class MemoryRelationship {
     @Builder.Default
     private int coActivationCount = 0;
 
+    @Column(name = "usage_boost", nullable = false)
+    @Builder.Default
+    private double usageBoost = 0.0;
+
     @Column(name = "last_activated_at")
     private Instant lastActivatedAt;
 

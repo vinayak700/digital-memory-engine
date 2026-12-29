@@ -37,6 +37,9 @@ public class AssistantService {
     private final TopicService topicService;
     private final Cache<String, AssistantModels.AssistantResponse> idempotencyCache;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.reminder.service.ReminderService> reminderServiceProvider;
+
     public AssistantService(
             VoiceIntentRouter router,
             List<AssistantActionHandler> handlerBeans,
@@ -217,6 +220,37 @@ public class AssistantService {
                             .execute(callId, ctx, plan, startNanos);
                     yield new AssistantModels.ToolExecuteResponse(callId, tool, true,
                             ui.decision() != null ? ui.decision() : Map.of("verdict", ui.displayText()), ui);
+                }
+                case "set_reminder" -> {
+                    String title = str(args, "title", "Reminder");
+                    String dueIso = str(args, "dueIso", "");
+                    int inMin = intArg(args, "inMinutes", 0);
+                    String repeat = str(args, "repeatRule", "NONE");
+                    java.time.Instant due;
+                    if (!dueIso.isBlank()) {
+                        try {
+                            due = java.time.Instant.parse(dueIso);
+                        } catch (Exception e) {
+                            due = java.time.Instant.now().plus(java.time.Duration.ofMinutes(inMin > 0 ? inMin : 60));
+                        }
+                    } else {
+                        due = java.time.Instant.now().plus(java.time.Duration.ofMinutes(inMin > 0 ? inMin : 60));
+                    }
+                    if (reminderServiceProvider == null || reminderServiceProvider.getIfAvailable() == null) {
+                        yield errTool(callId, tool, "Reminders unavailable.");
+                    }
+                    var rem = reminderServiceProvider.getIfAvailable().create(userId,
+                            new com.memory.context.engine.domain.reminder.service.ReminderService.CreateReminderRequest(title, due, repeat, null));
+                    yield new AssistantModels.ToolExecuteResponse(callId, tool, true, Map.of(
+                            "saved", true, "id", rem.id(), "title", rem.title(), "dueAt", rem.dueAt().toString()), null);
+                }
+                case "list_reminders" -> {
+                    if (reminderServiceProvider == null || reminderServiceProvider.getIfAvailable() == null) {
+                        yield errTool(callId, tool, "Reminders unavailable.");
+                    }
+                    var rems = reminderServiceProvider.getIfAvailable().listForUser(userId, true);
+                    yield new AssistantModels.ToolExecuteResponse(callId, tool, true, Map.of(
+                            "count", rems.size(), "reminders", rems), null);
                 }
                 case "pin_screen_note" -> {
                     // Signals client to upload current screen JPEG frame along with the memory

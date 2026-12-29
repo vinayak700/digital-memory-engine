@@ -29,6 +29,9 @@ public class MemoryOutcomeService {
     private final com.memory.context.engine.infrastructure.cache.UserCacheEvictor userCacheEvictor;
     private final com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.cognition.AdaptiveLearningService> adaptiveLearningProvider;
+
     public record CheckInItem(
             Long memoryId,
             String title,
@@ -80,6 +83,13 @@ public class MemoryOutcomeService {
                 .build();
 
         outcomeRepository.save(outcome);
+        if (adaptiveLearningProvider != null) {
+            var al = adaptiveLearningProvider.getIfAvailable();
+            if (al != null && (satisfactionScore >= 4 || satisfactionScore <= 2)) {
+                al.recordSignal(currentUser, memoryId, null,
+                        satisfactionScore >= 4 ? "OUTCOME_POS" : "OUTCOME_NEG");
+            }
+        }
         userCacheEvictor.evictDiscoveryForUser(currentUser);
         log.debug("Saved MemoryOutcome id={} for memoryId={}", outcome.getId(), memoryId);
     }

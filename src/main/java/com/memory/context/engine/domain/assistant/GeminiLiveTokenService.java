@@ -214,6 +214,21 @@ public class GeminiLiveTokenService {
                                         "decision", Map.of("type", "STRING", "description", "Decision statement or question")),
                                 "required", List.of("decision"))),
                 Map.of(
+                        "name", "set_reminder",
+                        "description", "Schedule a reminder or daily/weekly habit for the user.",
+                        "parameters", Map.of(
+                                "type", "OBJECT",
+                                "properties", Map.of(
+                                        "title", Map.of("type", "STRING", "description", "Short reminder text"),
+                                        "inMinutes", Map.of("type", "INTEGER", "description", "Minutes from now if relative (e.g. 20)"),
+                                        "dueIso", Map.of("type", "STRING", "description", "ISO-8601 UTC timestamp if absolute"),
+                                        "repeatRule", Map.of("type", "STRING", "description", "NONE, DAILY, or WEEKLY")),
+                                "required", List.of("title"))),
+                Map.of(
+                        "name", "list_reminders",
+                        "description", "List the user's pending reminders and habits.",
+                        "parameters", Map.of("type", "OBJECT", "properties", Map.of())),
+                Map.of(
                         "name", "pin_screen_note",
                         "description", "Save a memory summarizing what is currently visible on the user's shared screen. The client attaches the encrypted screenshot automatically.",
                         "parameters", Map.of(

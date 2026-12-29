@@ -130,7 +130,8 @@ public class VectorSearchStrategy implements SearchStrategy {
                             sig.degree,
                             sig.tags,
                             sig.createdAt,
-                            sig.salienceWeight);
+                            sig.salienceWeight,
+                            sig.adaptiveWeight);
                 })
                 .toList();
 
@@ -159,6 +160,7 @@ public class VectorSearchStrategy implements SearchStrategy {
                 SELECT m.id,
                        m.importance_score,
                        m.salience_weight,
+                       m.adaptive_weight,
                        m.created_at,
                        (SELECT AVG(o.satisfaction_score)::float8
                           FROM memory_outcomes o
@@ -183,6 +185,8 @@ public class VectorSearchStrategy implements SearchStrategy {
             int imp = rs.getInt("importance_score");
             double salW = rs.getDouble("salience_weight");
             if (rs.wasNull() || salW <= 0.0) salW = 1.0;
+            double adaptW = rs.getDouble("adaptive_weight");
+            if (rs.wasNull() || adaptW <= 0.0) adaptW = 1.0;
             var ts = rs.getTimestamp("created_at");
             Instant created = ts != null ? ts.toInstant() : null;
             double avgVal = rs.getDouble("avg_outcome");
@@ -196,7 +200,7 @@ public class VectorSearchStrategy implements SearchStrategy {
                     tags = Arrays.asList(arr);
                 }
             }
-            map.put(id, new EnrichmentSignals(imp, created, avgOutcome, degree, tags, salW));
+            map.put(id, new EnrichmentSignals(imp, created, avgOutcome, degree, tags, salW, adaptW));
         }, idParams);
 
         return map;
@@ -490,7 +494,8 @@ public class VectorSearchStrategy implements SearchStrategy {
             Double avgOutcome,
             int degree,
             List<String> tags,
-            double salienceWeight) {
-        static final EnrichmentSignals EMPTY = new EnrichmentSignals(5, null, null, 0, List.of(), 1.0);
+            double salienceWeight,
+            double adaptiveWeight) {
+        static final EnrichmentSignals EMPTY = new EnrichmentSignals(5, null, null, 0, List.of(), 1.0, 1.0);
     }
 }

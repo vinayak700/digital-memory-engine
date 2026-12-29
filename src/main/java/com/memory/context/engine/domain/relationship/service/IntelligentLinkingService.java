@@ -450,7 +450,8 @@ public class IntelligentLinkingService {
         return m.getTopics().stream()
                 .map(Topic::getName)
                 .filter(Objects::nonNull)
-                .map(String::toLowerCase)
+                .map(com.memory.context.engine.domain.cognition.EntityCanonicalizer::canonicalKey)
+                .filter(k -> !k.isEmpty())
                 .collect(Collectors.toSet());
     }
 
@@ -460,13 +461,25 @@ public class IntelligentLinkingService {
                 com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTEXT,
                 m.getContext());
         if (ctx == null) return Set.of();
-        Object raw = ctx.get("keywords");
-        if (!(raw instanceof Collection<?> col)) return Set.of();
         Set<String> tokens = new HashSet<>();
-        for (Object item : col) {
-            if (item == null) continue;
-            for (String w : item.toString().toLowerCase().split("\\s+")) {
-                if (w.length() >= 3) tokens.add(w);
+        Object raw = ctx.get("keywords");
+        if (raw instanceof Collection<?> col) {
+            for (Object item : col) {
+                if (item == null) continue;
+                for (String w : item.toString().toLowerCase().split("\\s+")) {
+                    if (w.length() >= 3) {
+                        String ck = com.memory.context.engine.domain.cognition.EntityCanonicalizer.canonicalKey(w);
+                        tokens.add(ck.isEmpty() ? w : ck);
+                    }
+                }
+            }
+        }
+        Object entities = ctx.get("entities");
+        if (entities instanceof Collection<?> ecol) {
+            for (Object item : ecol) {
+                if (item == null) continue;
+                String ck = com.memory.context.engine.domain.cognition.EntityCanonicalizer.canonicalKey(item.toString());
+                if (!ck.isEmpty()) tokens.add(ck);
             }
         }
         return tokens;

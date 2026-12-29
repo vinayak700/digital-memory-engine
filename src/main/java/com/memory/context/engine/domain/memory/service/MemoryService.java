@@ -63,6 +63,9 @@ public class MemoryService {
     private final com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto;
     private final org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.memory.context.engine.domain.cognition.AdaptiveLearningService adaptiveLearningService;
+
     @Transactional
     public MemoryResponse createMemory(CreateMemoryRequest request) {
         String userId = currentUser();
@@ -99,6 +102,7 @@ public class MemoryService {
                 .build();
 
         Memory saved = memoryRepository.save(memory);
+        recordEntitiesQuietly(userId, context, request.getTags());
 
         eventPublisher.publishEvent(new MemoryCreatedEvent(
                 saved.getId(),
@@ -343,6 +347,9 @@ public class MemoryService {
         }
 
         Memory saved = memoryRepository.save(memory);
+        if (contextModified || request.getTags() != null) {
+            recordEntitiesQuietly(userId, mergedContext, request.getTags());
+        }
 
         eventPublisher.publishEvent(new MemoryUpdatedEvent(id, userId, updatedFields));
 
@@ -393,6 +400,9 @@ public class MemoryService {
         brainService.cleanupUserBrainData(userId);
         askThreadService.cleanupUserData(userId);
         jdbcTemplate.update("DELETE FROM outbox_events WHERE user_id = ?", userId);
+        jdbcTemplate.update("DELETE FROM reminders WHERE user_id = ?", userId);
+        jdbcTemplate.update("DELETE FROM memory_signal_events WHERE user_id = ?", userId);
+        jdbcTemplate.update("DELETE FROM entity_aliases WHERE user_id = ?", userId);
         topicRepository.deleteByUserId(userId);
         auditRepository.deleteByUserId(userId);
 
@@ -478,6 +488,9 @@ public class MemoryService {
                     savedRes.getImportanceScore()));
         }
 
+        if (adaptiveLearningService != null) {
+            adaptiveLearningService.recordSignal(userId, memoryId, null, "RESOLVE");
+        }
         evictUserCaches(userId, memoryId);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("resolved", true);
@@ -536,6 +549,29 @@ public class MemoryService {
             topics.addAll(topicRepository.findAllById(topicIds));
         }
         return topics;
+    }
+
+    private void recordEntitiesQuietly(String userId, Map<String, Object> context, List<String> tags) {
+        if (adaptiveLearningService == null) return;
+        try {
+            List<String> raw = new ArrayList<>();
+            if (tags != null) {
+                raw.addAll(tags);
+            }
+            if (context != null) {
+                Object ents = context.get("entities");
+                if (ents instanceof Collection<?> col) {
+                    for (Object o : col) {
+                        if (o != null) raw.add(o.toString());
+                    }
+                }
+            }
+            if (!raw.isEmpty()) {
+                adaptiveLearningService.recordCanonicalEntities(userId, raw);
+            }
+        } catch (Exception ex) {
+            log.debug("Skipping canonical entity recording: {}", ex.getMessage());
+        }
     }
 
     private void evictUserCaches(String userId, Long memoryId) {

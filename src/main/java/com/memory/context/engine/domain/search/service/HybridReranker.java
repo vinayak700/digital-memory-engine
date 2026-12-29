@@ -39,7 +39,8 @@ public class HybridReranker {
             int graphDegree,
             List<String> tags,
             Instant createdAt,
-            double salienceWeight
+            double salienceWeight,
+            double adaptiveWeight
     ) {
         public RerankCandidate(
                 SearchResult result,
@@ -50,7 +51,20 @@ public class HybridReranker {
                 int graphDegree,
                 List<String> tags,
                 Instant createdAt) {
-            this(result, rrfNorm, rawSimilarity, importanceScore, avgOutcome, graphDegree, tags, createdAt, 1.0);
+            this(result, rrfNorm, rawSimilarity, importanceScore, avgOutcome, graphDegree, tags, createdAt, 1.0, 1.0);
+        }
+
+        public RerankCandidate(
+                SearchResult result,
+                double rrfNorm,
+                double rawSimilarity,
+                int importanceScore,
+                Double avgOutcome,
+                int graphDegree,
+                List<String> tags,
+                Instant createdAt,
+                double salienceWeight) {
+            this(result, rrfNorm, rawSimilarity, importanceScore, avgOutcome, graphDegree, tags, createdAt, salienceWeight, 1.0);
         }
     }
 
@@ -162,6 +176,9 @@ public class HybridReranker {
             if (c.avgOutcome() != null && c.avgOutcome() <= 2.0 && lexicalSignal < 0.75) {
                 composite -= 0.04;
             }
+            // Closed-loop adaptive signal multiplier (bounded +-0.08 so relevance stays king)
+            double adaptiveDelta = Math.max(-0.08, Math.min(0.08, (c.adaptiveWeight() - 1.0) * 0.08));
+            composite += adaptiveDelta;
 
             double finalScore = Math.max(0.0, Math.min(1.0, Math.round(composite * 1000.0) / 1000.0));
             SearchResult res = SearchResult.builder()

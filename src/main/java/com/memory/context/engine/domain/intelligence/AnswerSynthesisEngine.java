@@ -547,7 +547,18 @@ public class AnswerSynthesisEngine {
     }
 
     private static final java.util.regex.Pattern ABSENCE_PATTERN = java.util.regex.Pattern.compile(
-            "(nothing\\s+really\\s+comes\\s+to\\s+mind|not\\s+(?:mentioned\\s+)?in\\s+your\\s+notes|no\\s+mention\\s+of|don'?t\\s+have\\s+any\\s+notes|haven'?t\\s+(?:saved|recorded|written|mentioned)|nothing\\s+in\\s+your\\s+notes|no\\s+records?\\s+of|doesn'?t\\s+appear\\s+in\\s+your\\s+notes)",
+            "(nothing\\s+really\\s+comes\\s+to\\s+mind"
+                    + "|not\\s+(?:mentioned\\s+)?in\\s+your\\s+(?:saved\\s+)?notes"
+                    + "|no\\s+mention\\s+of"
+                    + "|(?:don'?t|do\\s+not)\\s+have\\s+any\\s+(?:notes|record|records|memories)"
+                    + "|(?:don'?t|do\\s+not)\\s+see\\s+anything"
+                    + "|couldn'?t\\s+find\\s+(?:any|anything)"
+                    + "|no\\s+relevant\\s+(?:notes|memories)"
+                    + "|no\\s+saved\\s+notes"
+                    + "|haven'?t\\s+(?:saved|recorded|written|mentioned)"
+                    + "|nothing\\s+in\\s+your\\s+(?:saved\\s+)?notes"
+                    + "|no\\s+records?\\s+of"
+                    + "|doesn'?t\\s+appear\\s+in\\s+your\\s+(?:saved\\s+)?notes)",
             java.util.regex.Pattern.CASE_INSENSITIVE);
 
     /**

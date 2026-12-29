@@ -307,6 +307,12 @@ public class VoiceIntentRouter {
         if (lower.matches("^(mark|resolve|close|complete|done with)\\s+.+")) {
             return new AssistantModels.VoiceCommandPlan(AssistantIntentType.RESOLVE_OPEN_LOOP, 0.80, s, "", "", List.of(), 5, "latest", 6, s, "", "");
         }
+        if (lower.matches("^(remind me|set (a )?reminder|set timer).*")) {
+            return new AssistantModels.VoiceCommandPlan(AssistantIntentType.SET_REMINDER, 0.90, s, "", s, List.of("reminder"), 6, "latest", 6, s, "", "");
+        }
+        if (lower.contains("my reminders") || lower.contains("pending reminders") || lower.contains("my habits")) {
+            return new AssistantModels.VoiceCommandPlan(AssistantIntentType.LIST_REMINDERS, 0.90, s, "", "", List.of(), 5, "latest", 6, s, "", "");
+        }
         if (lower.endsWith("?") || lower.startsWith("what ") || lower.startsWith("why ") || lower.startsWith("how ") || lower.startsWith("when ") || lower.startsWith("who ")) {
             return new AssistantModels.VoiceCommandPlan(AssistantIntentType.ASK_BRAIN, 0.82, s, "", "", List.of(), 5, "latest", 6, s, "", "");
         }
@@ -342,7 +348,7 @@ public class VoiceIntentRouter {
                 Listen to the user's audio (or read USER_TEXT_COMMAND%s) and classify it into EXACTLY ONE intent.
                 Return STRICT JSON ONLY with these exact keys:
                 {
-                  "intent": "CREATE_MEMORY|BRIEFING_RECENT|ASK_BRAIN|SEARCH_MEMORIES|DECIDE|RESOLVE_OPEN_LOOP|NAVIGATE|CLARIFY",
+                  "intent": "CREATE_MEMORY|BRIEFING_RECENT|ASK_BRAIN|SEARCH_MEMORIES|DECIDE|RESOLVE_OPEN_LOOP|SET_REMINDER|LIST_REMINDERS|NAVIGATE|CLARIFY",
                   "confidence": 0.0 to 1.0,
                   "transcript": "accurate clean transcript of what the user said (or the typed command)",
                   "title": "concise 3-8 word title if CREATE_MEMORY, else empty string",

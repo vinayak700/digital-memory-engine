@@ -11,6 +11,8 @@ public enum AssistantIntentType {
     SEARCH_MEMORIES(RiskTier.SAFE_READ),
     DECIDE(RiskTier.SAFE_READ),
     RESOLVE_OPEN_LOOP(RiskTier.REVERSIBLE_WRITE),
+    SET_REMINDER(RiskTier.REVERSIBLE_WRITE),
+    LIST_REMINDERS(RiskTier.SAFE_READ),
     NAVIGATE(RiskTier.SAFE_READ),
     CLARIFY(RiskTier.CLARIFY);
 
