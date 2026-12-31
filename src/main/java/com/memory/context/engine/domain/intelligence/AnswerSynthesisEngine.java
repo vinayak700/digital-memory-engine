@@ -367,7 +367,7 @@ public class AnswerSynthesisEngine {
             // Longitudinal drift recall: explicitly pair earliest notes (t0) against latest notes (t1)!
             direct = retrieveTemporalEvolution(userId, segmentId, MAX_DIRECT_MEMORIES);
         } else {
-            int searchLimit = segmentId != null ? MAX_DIRECT_MEMORIES * 4 : MAX_DIRECT_MEMORIES;
+            int searchLimit = segmentId != null ? Math.max(MAX_DIRECT_MEMORIES * 6, 36) : MAX_DIRECT_MEMORIES;
             List<SearchResult> rawDirect = searchStrategyFactory.getDefaultStrategy().search(
                     SearchRequest.builder()
                             .query(question)
@@ -382,13 +382,10 @@ public class AnswerSynthesisEngine {
                         .limit(MAX_DIRECT_MEMORIES)
                         .toList();
             }
-            if (!rawDirect.isEmpty() && rawDirect.get(0).getSimilarityScore() >= 0.65) {
-                direct = rawDirect.stream()
-                        .filter(sr -> sr.getSimilarityScore() >= 0.28)
-                        .toList();
-            } else {
-                direct = rawDirect;
-            }
+            double minFloor = (!rawDirect.isEmpty() && rawDirect.get(0).getSimilarityScore() >= 0.65) ? 0.28 : 0.25;
+            direct = rawDirect.stream()
+                    .filter(sr -> sr.getSimilarityScore() >= minFloor)
+                    .toList();
         }
         long retrieveMs = System.currentTimeMillis() - retrieveStart;
 
@@ -485,7 +482,7 @@ public class AnswerSynthesisEngine {
         if (segmentId != null) params.add(segmentId);
         params.add(limit);
         String sql = """
-                SELECT m.id, m.title, m.content, m.importance_score, m.activation_score, m.surprise_score, m.salience_weight,
+                SELECT m.id, m.title, m.content, m.importance_score, m.activation_score, m.surprise_score, m.salience_weight, m.adaptive_weight,
                        (SELECT AVG(o.satisfaction_score)::float8 FROM memory_outcomes o WHERE o.memory_id = m.id) AS avg_outcome,
                        COALESCE((
                            SELECT array_agg(t.name ORDER BY t.name)
@@ -494,7 +491,7 @@ public class AnswerSynthesisEngine {
                        ), ARRAY[]::text[]) AS tags
                 FROM memories m
                 WHERE m.user_id = ? AND m.archived = false %s
-                ORDER BY (0.42 * m.activation_score + 0.22 * m.surprise_score + 0.18 * (m.importance_score / 10.0) + 0.18 * LEAST(1.0, (m.salience_weight - 0.85) / 0.60)) DESC,
+                ORDER BY ((0.42 * m.activation_score + 0.22 * m.surprise_score + 0.18 * (m.importance_score / 10.0) + 0.18 * GREATEST(0.0, LEAST(1.0, (m.salience_weight - 0.85) / 0.60))) * LEAST(1.25, GREATEST(0.80, COALESCE(m.adaptive_weight, 1.0)))) DESC,
                          m.created_at DESC
                 LIMIT ?
                 """.formatted(segClause);
@@ -504,7 +501,9 @@ public class AnswerSynthesisEngine {
             int imp = rs.getInt("importance_score");
             double salW = rs.getDouble("salience_weight");
             double salNorm = rs.wasNull() ? 0.25 : Math.max(0.0, Math.min(1.0, (salW - 0.85) / 0.60));
-            double score = Math.min(1.0, Math.round((0.42 * act + 0.22 * surp + 0.18 * (imp / 10.0) + 0.18 * salNorm) * 1000.0) / 1000.0);
+            double adaptiveW = rs.getDouble("adaptive_weight");
+            double adaptiveFactor = rs.wasNull() ? 1.0 : Math.min(1.25, Math.max(0.80, adaptiveW));
+            double score = Math.min(1.0, Math.round((0.42 * act + 0.22 * surp + 0.18 * (imp / 10.0) + 0.18 * salNorm) * adaptiveFactor * 1000.0) / 1000.0);
             double avgVal = rs.getDouble("avg_outcome");
             Double avgOutcome = rs.wasNull() ? null : Math.round(avgVal * 100.0) / 100.0;
             java.sql.Array tagArr = rs.getArray("tags");
@@ -561,12 +560,16 @@ public class AnswerSynthesisEngine {
                     + "|doesn'?t\\s+appear\\s+in\\s+your\\s+(?:saved\\s+)?notes)",
             java.util.regex.Pattern.CASE_INSENSITIVE);
 
+    private static final java.util.regex.Pattern CITATION_MARKER_PATTERN =
+            java.util.regex.Pattern.compile("\\[\\d+(?:\\s*,\\s*\\d+)*\\]");
+
     /**
      * Metacognitive citation gate: strips irrelevant citations when the synthesized answer
      * honestly concludes the user's memory has nothing on the topic.
      */
     public static boolean isAbsenceAnswer(String answer) {
         if (answer == null || answer.isBlank()) return true;
+        if (CITATION_MARKER_PATTERN.matcher(answer).find()) return false;
         return ABSENCE_PATTERN.matcher(answer).find();
     }
 

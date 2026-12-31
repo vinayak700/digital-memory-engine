@@ -47,3 +47,7 @@ services:
         value: "false"
       - key: BRAIN_MASTER_KEY
         sync: false
+      - key: SPRING_PROFILES_ACTIVE
+        value: "prod"
+      - key: BRAIN_MASTER_KEY_REQUIRED
+        value: "true"

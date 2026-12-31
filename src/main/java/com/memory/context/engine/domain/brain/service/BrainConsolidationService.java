@@ -655,22 +655,25 @@ public class BrainConsolidationService {
             outcomeLens = seg.getOutcomeLens();
         }
 
-        List<Memory> delta;
-        if (force && lastId == 0L) {
+        int totalCount = (int) countMemories(userId, segmentId);
+        List<Memory> delta = null;
+        if (lastId == 0L && totalCount <= INITIAL_SEED_LIMIT) {
             delta = segmentId == null
                     ? memoryRepository.findByUserIdAndArchivedFalseOrderByImportanceScoreDescCreatedAtDesc(
-                    userId, PageRequest.of(0, INITIAL_SEED_LIMIT))
+                    userId, PageRequest.of(0, INITIAL_SEED_LIMIT + 1))
                     : memoryRepository.findByUserIdAndSegmentIdAndArchivedFalseOrderByImportanceScoreDescCreatedAtDesc(
-                    userId, segmentId, PageRequest.of(0, INITIAL_SEED_LIMIT));
-        } else {
+                    userId, segmentId, PageRequest.of(0, INITIAL_SEED_LIMIT + 1));
+            if (delta.size() > INITIAL_SEED_LIMIT) {
+                delta = null;
+            }
+        }
+        if (delta == null) {
             delta = segmentId == null
                     ? memoryRepository.findByUserIdAndArchivedFalseAndIdGreaterThanOrderByIdAsc(
                     userId, lastId, PageRequest.of(0, MAX_DELTA_BATCH))
                     : memoryRepository.findByUserIdAndSegmentIdAndArchivedFalseAndIdGreaterThanOrderByIdAsc(
                     userId, segmentId, lastId, PageRequest.of(0, MAX_DELTA_BATCH));
         }
-
-        int totalCount = (int) countMemories(userId, segmentId);
         Integer edgeCountObj = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM memory_relationships r " +
                         "JOIN memories ms ON ms.id = r.source_memory_id " +
@@ -712,7 +715,7 @@ public class BrainConsolidationService {
 
         return new ConsolidationContext(
                 scopeName, outcomeLens, currentVersion, currentPayload,
-                st != null ? st.getLastSourceMemoryId() : 0L,
+                lastId,
                 deltaSnapshots, outcomesByMemory, totalCount, edgeCount);
     }
 

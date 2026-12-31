@@ -36,7 +36,7 @@ public class FieldEncryptionService {
     public static final String SCOPE_MEDIA_SUMMARY = "media:summary";
 
     private static final String BLIND_TOKEN_DOMAIN = "blind-search-v1";
-    private static final int MAX_BLIND_TOKENS = 80;
+    private static final int MAX_BLIND_TOKENS = 200;
     private static final int BLIND_HEX_CHARS = 16; // 64-bit keyed HMAC tag
 
     private static final Set<String> STOP_WORDS = Set.of(
@@ -157,6 +157,8 @@ public class FieldEncryptionService {
         for (String tok : tokenize(title)) {
             if (tokens.size() >= MAX_BLIND_TOKENS) break;
             tokens.add(cryptoService.hmacUserHex(userId, BLIND_TOKEN_DOMAIN, tok, BLIND_HEX_CHARS));
+            if (tokens.size() >= MAX_BLIND_TOKENS) break;
+            tokens.add(cryptoService.hmacUserHex(userId, BLIND_TOKEN_DOMAIN, "t:" + tok, BLIND_HEX_CHARS));
         }
         for (String tok : tokenize(content)) {
             if (tokens.size() >= MAX_BLIND_TOKENS) break;
@@ -188,6 +190,7 @@ public class FieldEncryptionService {
         String[] parts = raw.toLowerCase(Locale.ROOT).split("[^\\p{L}\\p{N}+#._-]+");
         List<String> out = new ArrayList<>();
         for (String p : parts) {
+            p = p.replaceAll("^[._-]+|[._-]+$", "");
             if (p.isEmpty()) continue;
             if (p.length() < 2 && !"c".equals(p)) continue;
             if (STOP_WORDS.contains(p)) continue;

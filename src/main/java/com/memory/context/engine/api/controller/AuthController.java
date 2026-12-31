@@ -112,6 +112,10 @@ public class AuthController {
                         return ResponseEntity.status(HttpStatus.CONFLICT)
                                 .body(Map.of("message", "That email is already linked to a different Google account."));
                     }
+                    if (!user.isEmailVerified()) {
+                        return ResponseEntity.status(HttpStatus.CONFLICT)
+                                .body(Map.of("message", "An unverified account already uses this email. Sign in with your password and link Google in Account Settings."));
+                    }
                     user.setGoogleSub(profile.sub());
                     user.setGoogleEmail(profile.email());
                     user.setEmailVerified(true);

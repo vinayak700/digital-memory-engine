@@ -55,8 +55,7 @@ public class ReminderController {
     public ResponseEntity<Map<String, Object>> recordSignal(@RequestBody SignalRequest req) {
         boolean recorded = false;
         if (req != null && req.signalType() != null) {
-            adaptiveLearningService.recordSignal(currentUser(), req.memoryId(), req.edgeId(), req.signalType());
-            recorded = true;
+            recorded = adaptiveLearningService.recordSignal(currentUser(), req.memoryId(), req.edgeId(), req.signalType());
         }
         return ResponseEntity.accepted().body(Map.of("ok", true, "recorded", recorded));
     }

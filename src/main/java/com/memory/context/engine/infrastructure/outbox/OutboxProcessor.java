@@ -257,6 +257,39 @@ public class OutboxProcessor {
         } catch (Exception e) {
             log.debug("Retention purge skipped: {}", e.getMessage());
         }
+        try {
+            int deadLetterDeleted = jdbcTemplate.update(
+                    """
+                            DELETE FROM outbox_events
+                            WHERE id IN (
+                                SELECT id FROM outbox_events
+                                WHERE status = 'DEAD_LETTER'
+                                  AND created_at < NOW() - INTERVAL '14 days'
+                                LIMIT 2000
+                            )
+                            """);
+            if (deadLetterDeleted > 0) {
+                log.info("Retention purge completed: deadLetterOutbox={}", deadLetterDeleted);
+            }
+        } catch (Exception e) {
+            log.debug("Dead-letter outbox purge skipped: {}", e.getMessage());
+        }
+        try {
+            int signalEventsDeleted = jdbcTemplate.update(
+                    """
+                            DELETE FROM memory_signal_events
+                            WHERE id IN (
+                                SELECT id FROM memory_signal_events
+                                WHERE created_at < NOW() - INTERVAL '90 days'
+                                LIMIT 2000
+                            )
+                            """);
+            if (signalEventsDeleted > 0) {
+                log.info("Retention purge completed: memorySignalEvents={}", signalEventsDeleted);
+            }
+        } catch (Exception e) {
+            log.debug("Memory signal event purge skipped: {}", e.getMessage());
+        }
     }
 
     private String truncate(String s, int max) {

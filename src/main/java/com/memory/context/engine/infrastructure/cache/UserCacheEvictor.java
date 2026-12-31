@@ -30,7 +30,7 @@ import java.util.concurrent.Executor;
 @Component
 public class UserCacheEvictor {
 
-    public static final String ANSWERS_CACHE = "answers";
+    public static final String ANSWERS_CACHE = CacheNames.ANSWERS;
 
     private final CacheManager cacheManager;
     private final RedisTemplate<String, Object> redisTemplate;

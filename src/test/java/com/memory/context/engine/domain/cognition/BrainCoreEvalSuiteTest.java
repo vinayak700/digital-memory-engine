@@ -107,24 +107,31 @@ class BrainCoreEvalSuiteTest {
         double recallAt3 = hitAt3 / (double) qaPairs.length;
         double mrr = mrrSum / qaPairs.length;
 
-        // ── 2. ENTITY CANONICALIZATION EVAL: 25 cases (15 positive merges + 10 distinct non-merges) ──
+        // ── 2. ENTITY CANONICALIZATION EVAL: 32 cases (17 positive merges + 15 distinct non-merges) ──
         String[][] mustMerge = {
                 {"PostgreSQL 17", "postgres-17"}, {"Postgres 17", "pg 17"}, {"k8s", "Kubernetes"},
                 {"Project Aurora", "aurora"}, {"Dr. Priya Sharma", "priya sharma"}, {"Priya", "Priya Sharma"},
                 {"ReactJS", "react"}, {"NodeJS", "node"}, {"TypeScript", "ts"}, {"JavaScript", "js"},
                 {"Cloudflare R2", "r2"}, {"Spring Boot", "springboot"}, {"#security", "security"},
-                {"@vinayak", "vinayak"}, {"postgresql", "PostgreSQL"}
+                {"@vinayak", "vinayak"}, {"postgresql", "PostgreSQL"},
+                {"Next.js", "NextJS"}, {"Spring Boot 3", "springboot3"}
         };
         String[][] mustNotMerge = {
                 {"Go", "Do"}, {"AI", "UI"}, {"Redis", "React"}, {"Priya", "Rahul"}, {"Java", "JavaScript"},
-                {"Postgres 16", "Postgres 17"}, {"AWS", "GCP"}, {"Cache", "Crash"}, {"R2", "S3"}, {"Auth", "Auto"}
+                {"Postgres 16", "Postgres 17"}, {"AWS", "GCP"}, {"Cache", "Crash"}, {"R2", "S3"}, {"Auth", "Auto"},
+                {"C++", "C#"}, {"C++", "C"}, {"React 18", "React 19"}, {"Redis 6", "Redis 7"}, {"Next.js", "Next Auth"},
+                {"Python", "Python 3.12"}, {"Apollo", "Apollo 13"}
         };
         int tp = 0, fp = 0, fn = 0;
         for (String[] p : mustMerge) {
-            if (EntityCanonicalizer.isSameEntity(p[0], p[1])) tp++; else fn++;
+            boolean same = EntityCanonicalizer.isSameEntity(p[0], p[1]);
+            assertTrue(same, "Expected entity merge: " + p[0] + " <-> " + p[1]);
+            if (same) tp++; else fn++;
         }
         for (String[] n : mustNotMerge) {
-            if (EntityCanonicalizer.isSameEntity(n[0], n[1])) fp++;
+            boolean same = EntityCanonicalizer.isSameEntity(n[0], n[1]);
+            assertFalse(same, "Expected distinct entities: " + n[0] + " <-> " + n[1]);
+            if (same) fp++;
         }
         double entPrec = tp / (double) Math.max(1, tp + fp);
         double entRec = tp / (double) Math.max(1, tp + fn);
@@ -224,16 +231,18 @@ class BrainCoreEvalSuiteTest {
         double intentAcc = intentOk / (double) intentCases.length;
 
         // Print scorecard
+        int totalCases = qaPairs.length + mustMerge.length + mustNotMerge.length + salCases.length + groundCases.length + 4 + intentCases.length;
         System.out.printf(
-                "=== BRAIN CORE EVAL SCORECARD (120 cases) ===%n"
+                "=== BRAIN CORE EVAL SCORECARD (%d cases) ===%n"
                         + "Retrieval Recall@3 : %.1f%% (%d/%d) | Hit@1: %.1f%% | MRR: %.3f%n"
-                        + "Entity Canon F1    : %.1f%% (P=%.1f%% R=%.1f%%, tp=%d fp=%d fn=%d)%n"
+                        + "Entity Canon F1    : %.1f%% (%d cases, P=%.1f%% R=%.1f%%, tp=%d fp=%d fn=%d)%n"
                         + "Salience Accuracy  : %.1f%% (%d/%d)%n"
                         + "Grounding Gate Acc : %.1f%% (%d/%d)%n"
                         + "Intent Route Acc   : %.1f%% (%d/%d)%n"
                         + "Adaptive Bounds    : pos=%.3f neg=%.3f edgeMax=%.3f%n",
+                totalCases,
                 recallAt3 * 100, hitAt3, qaPairs.length, (hitAt1 * 100.0) / qaPairs.length, mrr,
-                entF1 * 100, entPrec * 100, entRec * 100, tp, fp, fn,
+                entF1 * 100, mustMerge.length + mustNotMerge.length, entPrec * 100, entRec * 100, tp, fp, fn,
                 salAcc * 100, salOk, salCases.length,
                 groundAcc * 100, groundOk, groundCases.length,
                 intentAcc * 100, intentOk, intentCases.length,

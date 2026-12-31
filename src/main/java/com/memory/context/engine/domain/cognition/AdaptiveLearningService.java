@@ -5,7 +5,6 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Collection;
 import java.util.List;
@@ -42,6 +41,37 @@ public class AdaptiveLearningService {
 
     private final JdbcTemplate jdbcTemplate;
     private final FieldEncryptionService fieldCrypto;
+    private final org.springframework.transaction.PlatformTransactionManager transactionManager;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.infrastructure.cache.UserCacheEvictor> userCacheEvictorProvider;
+
+    private void runAfterCommitOrNow(Runnable work) {
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override
+                        public void afterCompletion(int status) {
+                            if (status == STATUS_COMMITTED) {
+                                work.run();
+                            }
+                        }
+                    });
+        } else {
+            work.run();
+        }
+    }
+
+    private <T> T inNewTx(java.util.function.Supplier<T> work, T fallback) {
+        var tx = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+        tx.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        try {
+            return tx.execute(status -> work.get());
+        } catch (Exception ex) {
+            log.debug("Adaptive learning tx skipped: {}", ex.getMessage());
+            return fallback;
+        }
+    }
 
     /** Pure deterministic weight update formula (shared by production + golden eval suite). */
     public static double applyAdaptiveDelta(double currentWeight, String signalType) {
@@ -61,20 +91,62 @@ public class AdaptiveLearningService {
         return round3(clamp(currentBoost + delta, 0.0, MAX_USAGE_BOOST));
     }
 
-    @Transactional
-    public void recordSignal(String userId, Long memoryId, Long edgeId, String rawSignalType) {
-        if (userId == null || userId.isBlank() || rawSignalType == null) return;
+    public boolean recordSignal(String userId, Long memoryId, Long edgeId, String rawSignalType) {
+        if (userId == null || userId.isBlank() || rawSignalType == null) return false;
+        if (memoryId == null && edgeId == null) return false;
         String signal = rawSignalType.trim().toUpperCase(Locale.ROOT);
-        if (!VALID_SIGNALS.contains(signal)) return;
+        if (!VALID_SIGNALS.contains(signal)) return false;
 
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+            runAfterCommitOrNow(() -> executeSignal(userId, memoryId, edgeId, signal));
+            return true;
+        }
+        return executeSignal(userId, memoryId, edgeId, signal);
+    }
+
+    private boolean executeSignal(String userId, Long memoryId, Long edgeId, String signal) {
         double delta = SIGNAL_DELTAS.getOrDefault(signal, 0.0);
-        try {
-            jdbcTemplate.update(
+        boolean applied = Boolean.TRUE.equals(inNewTx(() -> {
+            if (memoryId != null) {
+                Integer owned = jdbcTemplate.queryForObject(
+                        "SELECT COUNT(*) FROM memories WHERE id = ? AND user_id = ?",
+                        Integer.class, memoryId, userId);
+                if (owned == null || owned == 0) return false;
+            }
+
+            if (edgeId != null) {
+                Integer ownedEdge = jdbcTemplate.queryForObject(
+                        """
+                                SELECT COUNT(*)
+                                FROM memory_relationships r
+                                JOIN memories ms ON ms.id = r.source_memory_id
+                                JOIN memories mt ON mt.id = r.target_memory_id
+                                WHERE r.id = ? AND ms.user_id = ? AND mt.user_id = ?
+                                """,
+                        Integer.class, edgeId, userId, userId);
+                if (ownedEdge == null || ownedEdge == 0) return false;
+            }
+
+            String lockKey = userId + ":" + memoryId + ":" + edgeId + ":" + signal;
+            jdbcTemplate.queryForObject("SELECT pg_advisory_xact_lock(hashtext(?))", Object.class, lockKey);
+
+            int inserted = jdbcTemplate.update(
                     """
                             INSERT INTO memory_signal_events (user_id, memory_id, edge_id, signal_type, weight_delta, created_at)
-                            VALUES (?, ?, ?, ?, ?, NOW())
+                            SELECT ?, ?, ?, ?, ?, NOW()
+                            WHERE NOT EXISTS (
+                                SELECT 1
+                                FROM memory_signal_events
+                                WHERE user_id = ?
+                                  AND memory_id IS NOT DISTINCT FROM ?
+                                  AND edge_id IS NOT DISTINCT FROM ?
+                                  AND signal_type = ?
+                                  AND created_at >= NOW() - INTERVAL '30 seconds'
+                            )
                             """,
-                    userId, memoryId, edgeId, signal, delta);
+                    userId, memoryId, edgeId, signal, delta,
+                    userId, memoryId, edgeId, signal);
+            if (inserted == 0) return false;
 
             if (memoryId != null) {
                 Double current = jdbcTemplate.query(
@@ -100,8 +172,10 @@ public class AdaptiveLearningService {
                                         co_activation_count = co_activation_count + 1,
                                         last_activated_at = NOW()
                                     WHERE (source_memory_id = ? OR target_memory_id = ?)
+                                      AND source_memory_id IN (SELECT id FROM memories WHERE user_id = ?)
+                                      AND target_memory_id IN (SELECT id FROM memories WHERE user_id = ?)
                                     """,
-                            MAX_USAGE_BOOST, edgeDelta, edgeDelta, memoryId, memoryId);
+                            MAX_USAGE_BOOST, edgeDelta, edgeDelta, memoryId, memoryId, userId, userId);
                 }
             }
 
@@ -119,38 +193,48 @@ public class AdaptiveLearningService {
                                 """,
                         MAX_USAGE_BOOST, edgeDelta, edgeDelta, edgeId);
             }
-        } catch (Exception ex) {
-            log.debug("Signal recording skipped user={} signal={}: {}", userId, signal, ex.getMessage());
+            return true;
+        }, false));
+        if (applied && userCacheEvictorProvider != null) {
+            try {
+                var evictor = userCacheEvictorProvider.getIfAvailable();
+                if (evictor != null) {
+                    evictor.evictDiscoveryForUser(userId);
+                }
+            } catch (Exception ex) {
+                log.debug("Adaptive learning cache eviction skipped: {}", ex.getMessage());
+            }
         }
+        return applied;
     }
 
     /**
      * Stores/increments canonical entity aliases encrypted per user, keyed by HMAC-SHA256 blind token.
      */
-    @Transactional
     public void recordCanonicalEntities(String userId, Collection<String> rawEntities) {
         if (userId == null || userId.isBlank() || rawEntities == null || rawEntities.isEmpty()) return;
         List<String> deduped = EntityCanonicalizer.deduplicate(rawEntities);
+        List<Object[]> batch = new java.util.ArrayList<>(deduped.size());
         for (String display : deduped) {
             String key = EntityCanonicalizer.canonicalKey(display);
             if (key.isEmpty()) continue;
-            String[] hashed = fieldCrypto.computeBlindTokens(userId, key, "");
-            if (hashed == null || hashed.length == 0) continue;
-            String blindKey = hashed[0];
+            String blindKey = fieldCrypto.blindHashHex(userId, "entity:alias", key, 16);
+            if (blindKey == null || blindKey.isBlank()) continue;
             String encName = fieldCrypto.encrypt(userId, "entity:name", display);
-            try {
-                jdbcTemplate.update(
-                        """
-                                INSERT INTO entity_aliases (user_id, canonical_key, display_name_enc, mention_count, updated_at)
-                                VALUES (?, ?, ?, 1, NOW())
-                                ON CONFLICT (user_id, canonical_key)
-                                DO UPDATE SET mention_count = entity_aliases.mention_count + 1, updated_at = NOW()
-                                """,
-                        userId, blindKey, encName);
-            } catch (Exception ex) {
-                log.debug("Entity alias upsert skipped: {}", ex.getMessage());
-            }
+            batch.add(new Object[]{userId, blindKey, encName});
         }
+        if (batch.isEmpty()) return;
+        runAfterCommitOrNow(() -> inNewTx(() -> {
+            jdbcTemplate.batchUpdate(
+                    """
+                            INSERT INTO entity_aliases (user_id, canonical_key, display_name_enc, mention_count, updated_at)
+                            VALUES (?, ?, ?, 1, NOW())
+                            ON CONFLICT (user_id, canonical_key)
+                            DO UPDATE SET mention_count = entity_aliases.mention_count + 1, updated_at = NOW()
+                            """,
+                    batch);
+            return null;
+        }, null));
     }
 
     public void cleanupUserData(String userId) {

@@ -316,6 +316,7 @@ public class GraphService {
                                         WHERE (r.source_memory_id = ANY(?) OR r.target_memory_id = ANY(?))
                                           AND ms.user_id = ? AND mt.user_id = ?
                                           AND ms.archived = false AND mt.archived = false
+                                        ORDER BY r.id ASC
                                         LIMIT 4000
                                         """);
                         var sqlArr = connection.createArrayOf("bigint", frontierArr);
@@ -408,16 +409,21 @@ public class GraphService {
                                   ELSE r.source_memory_id
                               END
                             WHERE w.depth < ?
+                              AND array_length(w.path, 1) <= ?
+                              AND r.source_memory_id <> r.target_memory_id
                               AND next_m.user_id = ?
                               AND next_m.archived = false
                               AND NOT (next_m.id = ANY(w.path))
                         )
-                        SELECT DISTINCT memory_id
+                        SELECT memory_id
                         FROM walk
                         WHERE memory_id <> ?
+                        GROUP BY memory_id
+                        ORDER BY MIN(depth) ASC, memory_id ASC
+                        LIMIT 500
                         """,
                 (rs, rowNum) -> rs.getLong("memory_id"),
-                memoryId, userId, safeDepth, userId, memoryId);
+                memoryId, userId, safeDepth, safeDepth, userId, memoryId);
 
         return new LinkedHashSet<>(ids);
     }

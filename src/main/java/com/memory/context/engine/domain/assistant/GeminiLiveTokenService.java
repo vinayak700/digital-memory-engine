@@ -140,9 +140,17 @@ public class GeminiLiveTokenService {
                 systemInstruction, reason);
     }
 
+    private static String sanitizePromptToken(String s, int maxLen) {
+        if (s == null || s.isBlank()) return "";
+        String cleaned = s.replaceAll("[\\p{Cc}\\r\\n<>]", "").trim();
+        return cleaned.length() > maxLen ? cleaned.substring(0, maxLen).trim() : cleaned;
+    }
+
     private String buildLiveSystemInstruction(String displayName, String timezone) {
-        String name = (displayName == null || displayName.isBlank()) ? "there" : displayName.trim();
-        String tz = (timezone == null || timezone.isBlank()) ? "UTC" : timezone.trim();
+        String name = sanitizePromptToken(displayName, 60);
+        if (name.isEmpty()) name = "there";
+        String tz = sanitizePromptToken(timezone, 50);
+        if (tz.isEmpty()) tz = "UTC";
         return """
                 You are Memory Engine Live — a quiet, accurate voice assistant for %s's private notes (timezone: %s).
                 CRITICAL RULES:

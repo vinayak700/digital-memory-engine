@@ -1,6 +1,8 @@
 package com.memory.context.engine.infrastructure.ratelimit;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -16,15 +18,17 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Atomic Redis-based rate limiting filter.
  * Keys on authenticated principal (never spoofable X-User-Id header) or client IP for public endpoints.
- * Fails open if Redis is unavailable.
+ * Falls back to a bounded local Caffeine limiter if Redis is unavailable.
  */
 @Slf4j
 @Component
@@ -35,6 +39,7 @@ public class RateLimitingFilter extends OncePerRequestFilter {
     private static final int WRITE_MAX_REQUESTS_PER_MINUTE = 120;
     private static final int AUTH_MAX_REQUESTS_PER_MINUTE = 20;
     private static final long WINDOW_SECONDS = 60L;
+    private static final int LOCAL_FALLBACK_MAX_SIZE = 10_000;
 
     // Atomic INCR + self-healing EXPIRE returning {currentCount, ttlSeconds}
     private static final DefaultRedisScript<List> INCREMENT_SCRIPT = new DefaultRedisScript<>(
@@ -55,6 +60,10 @@ public class RateLimitingFilter extends OncePerRequestFilter {
 
     private final org.springframework.data.redis.core.StringRedisTemplate stringRedisTemplate;
     private final ObjectMapper objectMapper;
+    private final Cache<String, LocalWindow> localFallbackLimiter = Caffeine.newBuilder()
+            .maximumSize(LOCAL_FALLBACK_MAX_SIZE)
+            .expireAfterWrite(Duration.ofSeconds(WINDOW_SECONDS))
+            .build();
 
     public RateLimitingFilter(
             org.springframework.data.redis.core.StringRedisTemplate stringRedisTemplate,
@@ -85,7 +94,10 @@ public class RateLimitingFilter extends OncePerRequestFilter {
                 || path.equals("/api/v1/auth/google")
                 || path.startsWith("/api/v1/auth/forgot-password")
                 || path.startsWith("/api/v1/auth/reset-password")
-                || path.startsWith("/api/v1/auth/change-password");
+                || path.startsWith("/api/v1/auth/change-password")
+                || path.startsWith("/api/v1/auth/refresh")
+                || path.startsWith("/api/v1/auth/logout")
+                || path.startsWith("/api/v1/auth/sessions/resolve-limit");
         boolean isReadOnly = "GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method);
         int limit = isAuthEndpoint
                 ? AUTH_MAX_REQUESTS_PER_MINUTE
@@ -102,6 +114,8 @@ public class RateLimitingFilter extends OncePerRequestFilter {
         String bucket = isAuthEndpoint ? "auth:" : (isReadOnly ? "api-read:" : "api-write:");
         String key = RATE_LIMIT_KEY_PREFIX + bucket + subject;
 
+        long currentCount;
+        long ttl;
         try {
             @SuppressWarnings("unchecked")
             List<Object> result = stringRedisTemplate.execute(
@@ -109,8 +123,8 @@ public class RateLimitingFilter extends OncePerRequestFilter {
                     Collections.singletonList(key),
                     String.valueOf(WINDOW_SECONDS));
 
-            long currentCount = 1L;
-            long ttl = WINDOW_SECONDS;
+            currentCount = 1L;
+            ttl = WINDOW_SECONDS;
             if (result != null && result.size() >= 2) {
                 if (result.get(0) instanceof Number n) {
                     currentCount = n.longValue();
@@ -119,18 +133,23 @@ public class RateLimitingFilter extends OncePerRequestFilter {
                     ttl = n.longValue();
                 }
             }
-
-            response.setHeader("X-RateLimit-Limit", String.valueOf(limit));
-            response.setHeader("X-RateLimit-Remaining", String.valueOf(Math.max(0, limit - currentCount)));
-            response.setHeader("X-RateLimit-Reset", String.valueOf(Instant.now().plusSeconds(ttl).getEpochSecond()));
-
-            if (currentCount > limit) {
-                log.warn("Rate limit exceeded for {} (count={}, limit={})", key, currentCount, limit);
-                sendRateLimitResponse(response, ttl);
-                return;
-            }
         } catch (Exception e) {
-            log.warn("Rate limiting bypassed due to Redis error: {}", e.getMessage());
+            log.warn("Redis rate limiting unavailable, using local fallback: {}", e.getMessage());
+            long nowSec = Instant.now().getEpochSecond();
+            LocalWindow window = localFallbackLimiter.get(key, k -> new LocalWindow(nowSec));
+            currentCount = window.count.incrementAndGet();
+            long elapsed = Math.max(0L, nowSec - window.windowStartEpochSecond);
+            ttl = Math.max(1L, WINDOW_SECONDS - elapsed);
+        }
+
+        response.setHeader("X-RateLimit-Limit", String.valueOf(limit));
+        response.setHeader("X-RateLimit-Remaining", String.valueOf(Math.max(0, limit - currentCount)));
+        response.setHeader("X-RateLimit-Reset", String.valueOf(Instant.now().plusSeconds(ttl).getEpochSecond()));
+
+        if (currentCount > limit) {
+            log.warn("Rate limit exceeded for {} (count={}, limit={})", key, currentCount, limit);
+            sendRateLimitResponse(response, ttl);
+            return;
         }
 
         filterChain.doFilter(request, response);
@@ -139,7 +158,13 @@ public class RateLimitingFilter extends OncePerRequestFilter {
     private String resolveClientIp(HttpServletRequest request) {
         String forwarded = request.getHeader("X-Forwarded-For");
         if (forwarded != null && !forwarded.isBlank()) {
-            return forwarded.split(",")[0].trim();
+            String[] parts = forwarded.split(",");
+            for (int i = parts.length - 1; i >= 0; i--) {
+                String candidate = parts[i].trim();
+                if (!candidate.isEmpty()) {
+                    return candidate;
+                }
+            }
         }
         return request.getRemoteAddr();
     }
@@ -155,5 +180,14 @@ public class RateLimitingFilter extends OncePerRequestFilter {
                 "retryAfterSeconds", ttlSeconds);
 
         response.getWriter().write(objectMapper.writeValueAsString(errorBody));
+    }
+
+    private static final class LocalWindow {
+        private final long windowStartEpochSecond;
+        private final AtomicLong count = new AtomicLong(0);
+
+        private LocalWindow(long windowStartEpochSecond) {
+            this.windowStartEpochSecond = windowStartEpochSecond;
+        }
     }
 }

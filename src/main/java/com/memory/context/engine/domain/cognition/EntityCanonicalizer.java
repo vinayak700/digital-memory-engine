@@ -21,7 +21,8 @@ public final class EntityCanonicalizer {
 
     private static final Pattern PREFIX_NOISE = Pattern.compile(
             "^(?:project|proj|app|service|svc|team|mr|mrs|ms|dr|prof|@|#)\\.?\\s+");
-    private static final Pattern NON_ALNUM = Pattern.compile("[^a-z0-9]+");
+    private static final Pattern NON_ALNUM = Pattern.compile("(?:(?<!\\d)\\.|\\.(?!\\d)|[^a-z0-9+#.])+");
+    private static final Pattern JS_SUFFIX = Pattern.compile("(?<=[a-z])\\.js\\b");
 
     private static final Map<String, String> TECH_SYNONYMS = Map.ofEntries(
             Map.entry("postgresql", "postgres"),
@@ -31,13 +32,25 @@ public final class EntityCanonicalizer {
             Map.entry("js", "javascript"),
             Map.entry("ts", "typescript"),
             Map.entry("nextjs", "next"),
+            Map.entry("next js", "next"),
             Map.entry("reactjs", "react"),
+            Map.entry("react js", "react"),
             Map.entry("nodejs", "node"),
+            Map.entry("node js", "node"),
             Map.entry("golang", "go"),
             Map.entry("cloudflare r2", "r2"),
             Map.entry("cf r2", "r2"),
             Map.entry("spring boot", "springboot"),
             Map.entry("aws s3", "s3"));
+
+    private static final Set<String> TECH_CANONICAL_VALUES = Set.copyOf(TECH_SYNONYMS.values());
+    private static final List<Map.Entry<Pattern, String>> MULTI_WORD_SYNONYMS = TECH_SYNONYMS.entrySet().stream()
+            .filter(e -> e.getKey().contains(" "))
+            .sorted((a, b) -> Integer.compare(b.getKey().length(), a.getKey().length()))
+            .map(e -> Map.entry(
+                    Pattern.compile("(?<![a-z0-9+#])" + Pattern.quote(e.getKey()) + "(?![a-z0-9+#])"),
+                    e.getValue()))
+            .toList();
 
     private static final Set<String> STOP_ENTITIES = Set.of(
             "the", "and", "for", "with", "from", "that", "this", "note", "notes", "memory", "memories", "task", "todo");
@@ -53,13 +66,21 @@ public final class EntityCanonicalizer {
         s = s.replaceFirst("^[@#]+", "").trim();
         s = PREFIX_NOISE.matcher(s).replaceFirst("").trim();
 
-        // Replace punctuation/hyphens/underscores with single spaces
+        // Strip .js suffix from tech names before punctuation cleanup
+        s = JS_SUFFIX.matcher(s).replaceAll("");
+
+        // Replace punctuation/hyphens/underscores with single spaces while keeping +, #, and digit-bounded dots
         s = NON_ALNUM.matcher(s).replaceAll(" ").trim();
         if (s.isEmpty() || STOP_ENTITIES.contains(s)) return "";
 
         // Check whole-phrase synonym map
         if (TECH_SYNONYMS.containsKey(s)) {
             return TECH_SYNONYMS.get(s);
+        }
+
+        // Apply multi-word synonyms before splitting into single tokens
+        for (var entry : MULTI_WORD_SYNONYMS) {
+            s = entry.getKey().matcher(s).replaceAll(entry.getValue());
         }
 
         // Token-level synonym normalization (e.g. "postgresql 17" -> "postgres 17")
@@ -94,10 +115,15 @@ public final class EntityCanonicalizer {
         String cb = kb.replace(" ", "");
         if (ca.equals(cb)) return true;
 
+        // Never merge entities with differing digit sequences (e.g. "Postgres 16" vs "Postgres 17", "Python" vs "Python 3.12")
+        String digitsA = ca.replaceAll("\\D+", "");
+        String digitsB = cb.replaceAll("\\D+", "");
+        if ((!digitsA.isEmpty() || !digitsB.isEmpty()) && !digitsA.equals(digitsB)) return false;
+
         // First-name match against full name (e.g., "Priya" vs "Priya Sharma")
-        // only when single token is >= 4 chars so short tokens never collide.
-        if (!ka.contains(" ") && ka.length() >= 4 && kb.startsWith(ka + " ")) return true;
-        if (!kb.contains(" ") && kb.length() >= 4 && ka.startsWith(kb + " ")) return true;
+        // only when single token is >= 4 chars and not a canonical tech name so short/tech tokens never collide.
+        if (!ka.contains(" ") && ka.length() >= 4 && !TECH_CANONICAL_VALUES.contains(ka) && kb.startsWith(ka + " ")) return true;
+        if (!kb.contains(" ") && kb.length() >= 4 && !TECH_CANONICAL_VALUES.contains(kb) && ka.startsWith(kb + " ")) return true;
 
         // Conservative fuzzy typo match only for longer strings (>= 6 chars)
         int minLen = Math.min(ca.length(), cb.length());

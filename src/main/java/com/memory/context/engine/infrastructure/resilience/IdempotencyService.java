@@ -1,8 +1,10 @@
 package com.memory.context.engine.infrastructure.resilience;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.memory.context.engine.domain.brain.crypto.FieldEncryptionService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
@@ -24,6 +26,8 @@ public class IdempotencyService {
 
     private static final String PREFIX = "idem:";
     private static final String LOCK_PREFIX = "idem-lock:";
+    private static final String ENCRYPTION_SCOPE = "dme-idemp-v1";
+    private static final String GLOBAL_SCOPE_USER = "global";
     private static final Duration RESPONSE_TTL = Duration.ofHours(24);
     private static final Duration LOCK_TTL = Duration.ofSeconds(30);
 
@@ -39,14 +43,27 @@ public class IdempotencyService {
     private final StringRedisTemplate stringRedisTemplate;
     private final ObjectMapper objectMapper;
 
+    @Autowired(required = false)
+    private FieldEncryptionService fieldEncryptionService;
+
     public <T> Optional<T> findCachedResponse(String userId, String key, Class<T> type) {
         if (key == null || key.isBlank()) {
             return Optional.empty();
         }
         try {
-            String json = stringRedisTemplate.opsForValue().get(buildKey(PREFIX, userId, key));
-            if (json == null || json.isBlank()) {
+            String stored = stringRedisTemplate.opsForValue().get(buildKey(PREFIX, userId, key));
+            if (stored == null || stored.isBlank()) {
                 return Optional.empty();
+            }
+            String json = stored;
+            if (fieldEncryptionService != null) {
+                if (!FieldEncryptionService.isEncrypted(stored)) {
+                    return Optional.empty();
+                }
+                json = fieldEncryptionService.decrypt(effectiveScopeUser(userId), ENCRYPTION_SCOPE, stored);
+                if (json == null || json.isBlank()) {
+                    return Optional.empty();
+                }
             }
             return Optional.of(objectMapper.readValue(json, type));
         } catch (Exception e) {
@@ -112,7 +129,16 @@ public class IdempotencyService {
         }
         try {
             String json = objectMapper.writeValueAsString(response);
-            stringRedisTemplate.opsForValue().set(buildKey(PREFIX, userId, key), json, RESPONSE_TTL);
+            String payload = json;
+            if (fieldEncryptionService != null) {
+                String encrypted = fieldEncryptionService.encrypt(effectiveScopeUser(userId), ENCRYPTION_SCOPE, json);
+                if (!FieldEncryptionService.isEncrypted(encrypted)) {
+                    log.debug("Idempotency store bypassed: encryption unavailable");
+                    return;
+                }
+                payload = encrypted;
+            }
+            stringRedisTemplate.opsForValue().set(buildKey(PREFIX, userId, key), payload, RESPONSE_TTL);
         } catch (Exception e) {
             log.debug("Idempotency store bypassed: {}", e.getMessage());
         }
@@ -130,5 +156,9 @@ public class IdempotencyService {
             }
         }
         return prefix + userId + ":" + cleanKey;
+    }
+
+    private String effectiveScopeUser(String userId) {
+        return (userId == null || userId.isBlank()) ? GLOBAL_SCOPE_USER : userId;
     }
 }

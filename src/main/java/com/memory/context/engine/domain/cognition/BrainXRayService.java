@@ -64,6 +64,7 @@ public class BrainXRayService {
     public void evictL1ForUser(String userId) {
         if (userId != null) {
             l1Cache.invalidate(userId);
+            inFlight.remove(userId);
         }
     }
 
@@ -80,7 +81,9 @@ public class BrainXRayService {
         }
         try {
             XRaySnapshot fresh = computeSnapshotFromDb(userId);
-            l1Cache.put(userId, fresh);
+            if (inFlight.get(userId) == created) {
+                l1Cache.put(userId, fresh);
+            }
             created.complete(fresh);
             return fresh;
         } catch (Throwable t) {
@@ -290,7 +293,7 @@ public class BrainXRayService {
 
                     if (step.isFrictionEdge || targetLooksNegative) {
                         friction += stepContribution;
-                    } else if (targetLooksPositive || !step.isFrictionEdge) {
+                    } else if (targetLooksPositive) {
                         win += stepContribution;
                     }
 
@@ -511,10 +514,12 @@ public class BrainXRayService {
             if (hasAnyTag(n, RESOLVED_TAGS)) continue;
 
             boolean lowOutcome = n.avgOutcome() != null && n.avgOutcome() <= 2.4;
+            boolean severeLowOutcome = n.avgOutcome() != null && n.avgOutcome() <= 2.0;
+            boolean highOutcome = n.avgOutcome() != null && n.avgOutcome() >= 4.0;
             boolean flaggedTag = hasAnyTag(n, OPEN_LOOP_TAGS);
-            boolean isCauseSource = causedByTargets.contains(n.id());
+            boolean isCauseSource = causedByTargets.contains(n.id()) && !highOutcome;
 
-            if ((lowOutcome || flaggedTag || isCauseSource) && n.importanceScore() >= 7) {
+            if (severeLowOutcome || ((lowOutcome || flaggedTag || isCauseSource) && n.importanceScore() >= 7)) {
                 String reason = lowOutcome
                         ? "Low outcome (" + n.avgOutcome() + "/5) with no linked fix or safeguard yet."
                         : flaggedTag
@@ -540,7 +545,7 @@ public class BrainXRayService {
 
     private List<ContradictionInsight> computeContradictions(List<EdgeInfo> edges, Map<Long, NodeInfo> nodeMap) {
         return edges.stream()
-                .filter(e -> e.type() == RelationshipType.CONTRADICTS || e.type() == RelationshipType.SUPERSEDES)
+                .filter(e -> e.type() == RelationshipType.CONTRADICTS)
                 .sorted(Comparator.comparingDouble(EdgeInfo::strength).reversed())
                 .limit(6)
                 .map(e -> {
@@ -548,9 +553,7 @@ public class BrainXRayService {
                     NodeInfo tgt = nodeMap.get(e.targetId());
                     String explanation = (e.reason() != null && !e.reason().isBlank())
                             ? e.reason()
-                            : (e.type() == RelationshipType.CONTRADICTS
-                            ? "These two notes pull in opposite directions."
-                            : "Your newer note replaces or updates an older belief.");
+                            : "These two notes pull in opposite directions.";
                     return new ContradictionInsight(
                             e.id(),
                             e.type().name(),

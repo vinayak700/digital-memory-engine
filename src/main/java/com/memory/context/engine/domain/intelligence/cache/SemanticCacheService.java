@@ -16,6 +16,7 @@ import org.springframework.stereotype.Service;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -58,8 +59,12 @@ public class SemanticCacheService {
             "related", "about", "regarding", "concerning", "to", "for", "with", "from",
             "a", "an", "the", "and", "or", "but", "have", "has", "had", "any", "some", "in");
 
-    private static final Set<String> SHORT_TECH_TERMS = Set.of("go", "ai", "ml", "db", "sql", "io", "git", "aws",
-            "gcp");
+    private static final Set<String> SHORT_TECH_TERMS = Set.of(
+            "no", "r2", "s3", "ts", "js", "pg", "go", "ai", "ui", "ml", "db", "sql", "io", "git", "aws",
+            "gcp", "c++", "c#");
+
+    private static final Pattern NUMERIC_TOKEN_PATTERN = Pattern.compile("\\d+");
+    private static final Pattern VERSION_TOKEN_PATTERN = Pattern.compile("^[vq]\\d+$");
 
     public SemanticCacheService(KeywordExtractionService keywordExtractionService,
             RedisTemplate<String, Object> redisTemplate) {
@@ -89,7 +94,10 @@ public class SemanticCacheService {
         Set<String> keywords = Arrays.stream(words)
                 .map(String::trim)
                 .filter(w -> !w.isEmpty())
-                .filter(w -> w.length() > 2 || SHORT_TECH_TERMS.contains(w))
+                .filter(w -> w.length() > 2
+                        || SHORT_TECH_TERMS.contains(w)
+                        || NUMERIC_TOKEN_PATTERN.matcher(w).matches()
+                        || VERSION_TOKEN_PATTERN.matcher(w).matches())
                 .filter(w -> !QUESTION_STOP_WORDS.contains(w))
                 .collect(Collectors.toCollection(HashSet::new));
 

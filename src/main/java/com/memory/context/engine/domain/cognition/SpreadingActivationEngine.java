@@ -53,7 +53,7 @@ public class SpreadingActivationEngine {
         List<GraphEdge> edges = jdbcTemplate.query(
                 """
                         SELECT r.id, r.source_memory_id, r.target_memory_id,
-                               r.relationship_type, r.strength, r.reason, r.co_activation_count
+                               r.relationship_type, r.strength, r.reason, r.co_activation_count, r.usage_boost
                         FROM memory_relationships r
                         JOIN memories ms ON ms.id = r.source_memory_id
                         JOIN memories mt ON mt.id = r.target_memory_id
@@ -74,7 +74,8 @@ public class SpreadingActivationEngine {
                             RelationshipType.fromStringSafe(rs.getString("relationship_type")),
                             rs.getBigDecimal("strength") != null ? rs.getBigDecimal("strength").doubleValue() : 0.7,
                             reason,
-                            rs.getInt("co_activation_count"));
+                            rs.getInt("co_activation_count"),
+                            rs.getBigDecimal("usage_boost") != null ? rs.getBigDecimal("usage_boost").doubleValue() : 0.0);
                 },
                 userId, userId, MAX_EDGES_LOADED);
 
@@ -111,7 +112,9 @@ public class SpreadingActivationEngine {
 
             double hebbian = 1.0 + 0.18 * Math.log(1.0 + Math.max(0, e.coActivationCount()));
             double intentBoost = intentEdgeMultiplier(e.type(), intent);
-            double w = Math.max(0.05, e.strength()) * e.type().graphWeight() * hebbian * intentBoost;
+            double baseStrength = Math.max(0.05, e.strength());
+            double effectiveStrength = Math.min(1.5, baseStrength + Math.max(0.0, Math.min(0.5, e.usageBoost())));
+            double w = effectiveStrength * e.type().graphWeight() * hebbian * intentBoost;
 
             // Undirected spreading with slight directional preference for causal tracing
             double forwardW = w;
@@ -260,7 +263,19 @@ public class SpreadingActivationEngine {
             RelationshipType type,
             double strength,
             String reason,
-            int coActivationCount) {}
+            int coActivationCount,
+            double usageBoost) {
+        public GraphEdge(
+                long id,
+                long sourceId,
+                long targetId,
+                RelationshipType type,
+                double strength,
+                String reason,
+                int coActivationCount) {
+            this(id, sourceId, targetId, type, strength, reason, coActivationCount, 0.0);
+        }
+    }
 
     private record WeightedAdj(long neighborId, double weight, GraphEdge edge) {}
     private record BestEdge(String edgeType, String reason, long edgeId, int hop) {}
