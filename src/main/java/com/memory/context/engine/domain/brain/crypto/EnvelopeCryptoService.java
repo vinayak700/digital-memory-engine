@@ -88,6 +88,7 @@ public class EnvelopeCryptoService {
 
     private volatile byte[] masterKek;
     private volatile SecretKeySpec redisCacheKeySpec;
+    private volatile SecretKeySpec mlTelemetryHmacKeySpec;
 
     public EnvelopeCryptoService(UserEncryptionKeyRepository keyRepository) {
         this(keyRepository, null);
@@ -131,6 +132,12 @@ public class EnvelopeCryptoService {
                 "dme-redis-cache-salt-v1".getBytes(StandardCharsets.UTF_8),
                 "dme-redis-cache-v1");
         this.redisCacheKeySpec = new SecretKeySpec(redisKey, "AES");
+
+        byte[] mlTelemetryKey = hkdfSha256(
+                this.masterKek,
+                "dme-ml-telemetry-hmac-salt-v1".getBytes(StandardCharsets.UTF_8),
+                "dme-ml-telemetry-hmac-v1");
+        this.mlTelemetryHmacKeySpec = new SecretKeySpec(mlTelemetryKey, "HmacSHA256");
     }
 
     private boolean isProdProfile() {
@@ -148,6 +155,13 @@ public class EnvelopeCryptoService {
             init();
         }
         return this.redisCacheKeySpec;
+    }
+
+    public SecretKeySpec getMlTelemetryHmacKey() {
+        if (this.mlTelemetryHmacKeySpec == null) {
+            init();
+        }
+        return this.mlTelemetryHmacKeySpec;
     }
 
     /**

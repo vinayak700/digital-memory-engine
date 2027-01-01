@@ -45,6 +45,8 @@ public class AdaptiveLearningService {
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.infrastructure.cache.UserCacheEvictor> userCacheEvictorProvider;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.ml.RankTelemetryService> telemetryProvider;
 
     private void runAfterCommitOrNow(Runnable work) {
         if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
@@ -195,6 +197,16 @@ public class AdaptiveLearningService {
             }
             return true;
         }, false));
+        if (applied && memoryId != null && telemetryProvider != null) {
+            try {
+                var telemetry = telemetryProvider.getIfAvailable();
+                if (telemetry != null) {
+                    telemetry.recordSignalLabel(userId, memoryId, signal);
+                }
+            } catch (Exception ex) {
+                log.debug("ML telemetry label skipped: {}", ex.getMessage());
+            }
+        }
         if (applied && userCacheEvictorProvider != null) {
             try {
                 var evictor = userCacheEvictorProvider.getIfAvailable();
@@ -240,6 +252,12 @@ public class AdaptiveLearningService {
     public void cleanupUserData(String userId) {
         jdbcTemplate.update("DELETE FROM memory_signal_events WHERE user_id = ?", userId);
         jdbcTemplate.update("DELETE FROM entity_aliases WHERE user_id = ?", userId);
+        if (telemetryProvider != null) {
+            var telemetry = telemetryProvider.getIfAvailable();
+            if (telemetry != null) {
+                telemetry.deleteForUserNow(userId);
+            }
+        }
     }
 
     private static double clamp(double v, double min, double max) {

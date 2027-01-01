@@ -401,8 +401,12 @@ public class MemoryService {
         askThreadService.cleanupUserData(userId);
         jdbcTemplate.update("DELETE FROM outbox_events WHERE user_id = ?", userId);
         jdbcTemplate.update("DELETE FROM reminders WHERE user_id = ?", userId);
-        jdbcTemplate.update("DELETE FROM memory_signal_events WHERE user_id = ?", userId);
-        jdbcTemplate.update("DELETE FROM entity_aliases WHERE user_id = ?", userId);
+        if (adaptiveLearningService != null) {
+            adaptiveLearningService.cleanupUserData(userId);
+        } else {
+            jdbcTemplate.update("DELETE FROM memory_signal_events WHERE user_id = ?", userId);
+            jdbcTemplate.update("DELETE FROM entity_aliases WHERE user_id = ?", userId);
+        }
         topicRepository.deleteByUserId(userId);
         auditRepository.deleteByUserId(userId);
 

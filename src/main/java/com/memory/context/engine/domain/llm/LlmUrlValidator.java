@@ -21,49 +21,68 @@ public final class LlmUrlValidator {
             throw new IllegalArgumentException("Base URL is required.");
         }
         String normalized = LlmProviderPreset.normalizeBaseUrl(rawUrl);
+        validateEndpointUrl(normalized, allowLocal, false);
+        return normalized;
+    }
+
+    /**
+     * Validates a full outbound endpoint URL (without stripping paths):
+     * - Rejects blank URLs, malformed URIs, embedded userinfo, and out-of-range ports.
+     * - Loopback hosts may use http:// or https:// only when allowLoopbackHttp is true.
+     * - Non-loopback hosts must always use https://.
+     * - Unless allowPrivateEndpoints is true, blocks obfuscated IPv4, .internal/.local/.localhost,
+     *   metadata hosts, and DNS answers resolving to private/reserved IP ranges.
+     */
+    public static URI validateEndpointUrl(String rawUrl, boolean allowLoopbackHttp, boolean allowPrivateEndpoints) {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            throw new IllegalArgumentException("Endpoint URL is required.");
+        }
         URI uri;
         try {
-            uri = URI.create(normalized);
+            uri = URI.create(rawUrl.trim());
         } catch (Exception ex) {
-            throw new IllegalArgumentException("Invalid base URL format.");
+            throw new IllegalArgumentException("Invalid endpoint URL format.");
         }
 
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
         String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
         if (host.isBlank()) {
-            throw new IllegalArgumentException("Base URL must include a valid host.");
+            throw new IllegalArgumentException("Endpoint URL must include a valid host.");
         }
         if (uri.getUserInfo() != null) {
-            throw new IllegalArgumentException("Base URL must not include embedded credentials.");
+            throw new IllegalArgumentException("Endpoint URL must not include embedded credentials.");
+        }
+        int port = uri.getPort();
+        if (port != -1 && (port < 1 || port > 65535)) {
+            throw new IllegalArgumentException("Endpoint URL port must be between 1 and 65535.");
         }
 
         boolean isLoopbackHost = LOCAL_HOSTS.contains(host);
-
         if (isLoopbackHost) {
-            if (!allowLocal) {
-                throw new IllegalArgumentException("Localhost URLs are only allowed for Local / Custom presets.");
+            if (!allowLoopbackHttp) {
+                throw new IllegalArgumentException("Localhost URLs are only allowed for Local / Custom endpoints.");
             }
             if (!scheme.equals("http") && !scheme.equals("https")) {
                 throw new IllegalArgumentException("Local URL must use http:// or https://.");
             }
-            return normalized;
+            return uri;
         }
 
         if (!scheme.equals("https")) {
-            throw new IllegalArgumentException("Remote LLM endpoints must use https://.");
+            throw new IllegalArgumentException("Remote endpoints must use https://.");
         }
 
-        // Reject obfuscated single-integer/hex/octal IPv4 literals (e.g. 2852039166, 0xa9fea9fe, 127.1)
-        if (isObfuscatedIpv4(host)) {
-            throw new IllegalArgumentException("Endpoint host is not permitted for security reasons.");
+        if (!allowPrivateEndpoints) {
+            // Reject obfuscated single-integer/hex/octal IPv4 literals (e.g. 2852039166, 0xa9fea9fe, 127.1)
+            if (isObfuscatedIpv4(host)) {
+                throw new IllegalArgumentException("Endpoint host is not permitted for security reasons.");
+            }
+            // Resolve ALL DNS answers to stop DNS-to-private-IP / nip.io / metadata SSRF bypasses
+            if (isBlockedHostOrResolvedIp(host)) {
+                throw new IllegalArgumentException("Endpoint host is not permitted for security reasons.");
+            }
         }
-
-        // Resolve ALL DNS answers to stop DNS-to-private-IP / nip.io / metadata SSRF bypasses
-        if (isBlockedHostOrResolvedIp(host)) {
-            throw new IllegalArgumentException("Endpoint host is not permitted for security reasons.");
-        }
-
-        return normalized;
+        return uri;
     }
 
     private static boolean isObfuscatedIpv4(String host) {

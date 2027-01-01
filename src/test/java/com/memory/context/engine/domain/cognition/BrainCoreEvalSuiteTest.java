@@ -114,13 +114,16 @@ class BrainCoreEvalSuiteTest {
                 {"ReactJS", "react"}, {"NodeJS", "node"}, {"TypeScript", "ts"}, {"JavaScript", "js"},
                 {"Cloudflare R2", "r2"}, {"Spring Boot", "springboot"}, {"#security", "security"},
                 {"@vinayak", "vinayak"}, {"postgresql", "PostgreSQL"},
-                {"Next.js", "NextJS"}, {"Spring Boot 3", "springboot3"}
+                {"Next.js", "NextJS"}, {"Spring Boot 3", "springboot3"},
+                {"React.js", "React"}, {"psql", "PostgreSQL"}, {"k8s cluster", "Kubernetes cluster"},
+                {"Dr. Alex", "Alex Kumar"}, {"Node.js", "node"}
         };
         String[][] mustNotMerge = {
                 {"Go", "Do"}, {"AI", "UI"}, {"Redis", "React"}, {"Priya", "Rahul"}, {"Java", "JavaScript"},
                 {"Postgres 16", "Postgres 17"}, {"AWS", "GCP"}, {"Cache", "Crash"}, {"R2", "S3"}, {"Auth", "Auto"},
                 {"C++", "C#"}, {"C++", "C"}, {"React 18", "React 19"}, {"Redis 6", "Redis 7"}, {"Next.js", "Next Auth"},
-                {"Python", "Python 3.12"}, {"Apollo", "Apollo 13"}
+                {"Python", "Python 3.12"}, {"Apollo", "Apollo 13"},
+                {"C# 12", "C# 13"}, {"Java 17", "Java 25"}, {"v1", "v2"}, {"GPT 4", "GPT 5"}
         };
         int tp = 0, fp = 0, fn = 0;
         for (String[] p : mustMerge) {
@@ -191,7 +194,7 @@ class BrainCoreEvalSuiteTest {
         }
         double groundAcc = groundOk / (double) groundCases.length;
 
-        // ── 5. ADAPTIVE FEEDBACK & REMINDER INTENT EVAL: 20 cases ──
+        // ── 5. ADAPTIVE FEEDBACK & REMINDER INTENT EVAL: 24 cases ──
         double w = 1.0;
         for (int i = 0; i < 40; i++) w = AdaptiveLearningService.applyAdaptiveDelta(w, "OUTCOME_POS");
         assertTrue(w > 1.5 && w <= AdaptiveLearningService.MAX_ADAPTIVE_WEIGHT, "Positive weight bounded");
@@ -221,7 +224,11 @@ class BrainCoreEvalSuiteTest {
                 {"Should I take the remote offer?", "DECIDE"},
                 {"Mark R2 key task done", "RESOLVE_OPEN_LOOP"},
                 {"Open my knowledge graph", "NAVIGATE"},
-                {"Go to settings", "NAVIGATE"}
+                {"Go to settings", "NAVIGATE"},
+                {"Remind me every morning to stretch", "SET_REMINDER"},
+                {"Note down: rotate staging keys", "CREATE_MEMORY"},
+                {"Open ask AI", "NAVIGATE"},
+                {"List my reminders", "LIST_REMINDERS"}
         };
         for (String[] ic : intentCases) {
             // Note: ruleFallback is package-private in assistant package; call via route() with empty apiKey

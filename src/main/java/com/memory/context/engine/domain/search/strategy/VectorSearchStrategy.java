@@ -38,6 +38,11 @@ public class VectorSearchStrategy implements SearchStrategy {
     private final PlatformTransactionManager transactionManager;
     private final com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.ml.RankTelemetryService> telemetryProvider;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.ml.RerankerProvider> rerankerProvider;
+
     private TransactionTemplate readOnlyTx() {
         TransactionTemplate tt = new TransactionTemplate(transactionManager);
         tt.setReadOnly(true);
@@ -135,15 +140,132 @@ public class VectorSearchStrategy implements SearchStrategy {
                 })
                 .toList();
 
-        List<SearchResult> ranked = hybridReranker.rerank(query, rerankCandidates, limit, Instant.now());
+        com.memory.context.engine.domain.ml.RerankerProvider reranker =
+                rerankerProvider != null ? rerankerProvider.getIfAvailable() : null;
+        boolean rerankerActive = reranker != null && reranker.isEnabled();
+        List<HybridReranker.RankedEntry> rankedEntries;
+        String rankerVersion = "v0-heuristic";
+        Map<Long, Double> ceById = Map.of();
+
+        boolean hasNonShadowUnscoredTail = false;
+        if (rerankerActive) {
+            int stage3PoolSize = Math.max(limit, 20);
+            List<HybridReranker.RankedEntry> poolEntries = new ArrayList<>(
+                    hybridReranker.rerankWithFeaturesNoMmr(query, rerankCandidates, stage3PoolSize, Instant.now()));
+            if (poolEntries.size() > 1) {
+                List<String> docs = poolEntries.stream()
+                        .map(e -> {
+                            String t = e.result().getTitle() == null ? "" : e.result().getTitle();
+                            String c = e.result().getContent() == null ? "" : e.result().getContent();
+                            return t + "\n" + c;
+                        })
+                        .toList();
+                Optional<double[]> maybeScores = reranker.score(query, docs);
+                if (maybeScores.isPresent() && maybeScores.get().length > 0) {
+                    double[] scores = maybeScores.get();
+                    int scoredCount = Math.min(scores.length, poolEntries.size());
+                    Map<Long, Double> scoredMap = new HashMap<>(scoredCount);
+                    for (int i = 0; i < scoredCount; i++) {
+                        double s = scores[i];
+                        if (Double.isFinite(s)) {
+                            scoredMap.put(poolEntries.get(i).result().getId(), s);
+                        }
+                    }
+                    ceById = scoredMap;
+                    if (!reranker.isShadowMode() && !scoredMap.isEmpty()) {
+                        rankerVersion = reranker.getVersion();
+                        List<HybridReranker.RankedEntry> scoredPrefix = new ArrayList<>(scoredCount);
+                        List<HybridReranker.RankedEntry> unscoredTail = new ArrayList<>();
+                        for (int i = 0; i < poolEntries.size(); i++) {
+                            HybridReranker.RankedEntry e = poolEntries.get(i);
+                            Double ce = i < scoredCount ? scoredMap.get(e.result().getId()) : null;
+                            if (ce != null) {
+                                double mixed = Math.max(0.0, Math.min(1.0,
+                                        Math.round((0.65 * ce + 0.35 * e.heuristicScore()) * 1000.0) / 1000.0));
+                                e.result().setSimilarityScore(mixed);
+                                scoredPrefix.add(e);
+                            } else {
+                                unscoredTail.add(e);
+                            }
+                        }
+                        scoredPrefix.sort(Comparator.comparingDouble(
+                                (HybridReranker.RankedEntry e) -> e.result().getSimilarityScore()).reversed());
+                        if (unscoredTail.isEmpty()) {
+                            rankedEntries = hybridReranker.applyMmr(scoredPrefix, limit);
+                        } else {
+                            hasNonShadowUnscoredTail = true;
+                            // Keep unscored tail strictly behind scored prefix while applying diversity to both
+                            int prefixLimit = Math.min(limit, scoredPrefix.size());
+                            List<HybridReranker.RankedEntry> mmrPrefix = hybridReranker.applyMmr(scoredPrefix, prefixLimit);
+                            List<HybridReranker.RankedEntry> combined = new ArrayList<>(Math.min(limit, poolEntries.size()));
+                            combined.addAll(mmrPrefix);
+                            int remainingSlots = limit - combined.size();
+                            if (remainingSlots > 0) {
+                                combined.addAll(hybridReranker.applyMmr(
+                                        unscoredTail, Math.min(remainingSlots, unscoredTail.size())));
+                            }
+                            rankedEntries = combined;
+                        }
+                    } else {
+                        rankedEntries = hybridReranker.applyMmr(poolEntries, limit);
+                    }
+                } else {
+                    rankedEntries = hybridReranker.applyMmr(poolEntries, limit);
+                }
+            } else {
+                rankedEntries = poolEntries.stream().limit(limit).toList();
+            }
+        } else {
+            rankedEntries = new ArrayList<>(
+                    hybridReranker.rerankWithFeatures(query, rerankCandidates, limit, Instant.now()));
+        }
+
+        // Apply similarityThreshold BEFORE assigning position_shown and logging impressions.
+        List<HybridReranker.RankedEntry> shownEntries = rankedEntries;
         Double thresholdObj = request.getSimilarityThreshold();
         if (thresholdObj != null && Double.isFinite(thresholdObj) && thresholdObj > 0.0) {
             double threshold = thresholdObj;
-            return ranked.stream()
-                    .filter(r -> r.getSimilarityScore() >= threshold)
-                    .toList();
+            if (hasNonShadowUnscoredTail) {
+                List<HybridReranker.RankedEntry> filtered = new ArrayList<>();
+                boolean droppedScored = false;
+                for (HybridReranker.RankedEntry e : rankedEntries) {
+                    boolean scored = ceById.containsKey(e.result().getId());
+                    if (scored) {
+                        if (e.result().getSimilarityScore() >= threshold) {
+                            filtered.add(e);
+                        } else {
+                            droppedScored = true;
+                        }
+                    } else if (!droppedScored && e.result().getSimilarityScore() >= threshold) {
+                        filtered.add(e);
+                    }
+                }
+                shownEntries = filtered;
+            } else {
+                shownEntries = rankedEntries.stream()
+                        .filter(e -> e.result().getSimilarityScore() >= threshold)
+                        .toList();
+            }
         }
-        return ranked;
+
+        com.memory.context.engine.domain.ml.RankTelemetryService telemetry =
+                telemetryProvider != null ? telemetryProvider.getIfAvailable() : null;
+        if (telemetry != null && telemetry.isEnabled() && !shownEntries.isEmpty()) {
+            List<com.memory.context.engine.domain.ml.RankTelemetryService.ImpressionFeatures> rows = new ArrayList<>();
+            int cap = Math.min(shownEntries.size(), com.memory.context.engine.domain.ml.RankTelemetryService.MAX_IMPRESSIONS_PER_QUERY);
+            for (int i = 0; i < cap; i++) {
+                HybridReranker.RankedEntry e = shownEntries.get(i);
+                Double ceScore = ceById.get(e.result().getId());
+                rows.add(new com.memory.context.engine.domain.ml.RankTelemetryService.ImpressionFeatures(
+                        e.result().getId(), i + 1, e.rrfNorm(), e.rawSimilarity(),
+                        e.importanceNorm(), e.outcomeNorm(), e.salienceNorm(),
+                        e.centralityNorm(), e.recencyNorm(), e.adaptiveWeight(),
+                        e.heuristicScore(), ceScore));
+            }
+            telemetry.recordImpressions(userId, query, rankerVersion, rows);
+        }
+
+        return shownEntries.stream().map(HybridReranker.RankedEntry::result).toList();
     }
 
     private Map<Long, EnrichmentSignals> fetchEnrichmentSignals(String userId, Set<Long> ids) {

@@ -68,7 +68,38 @@ public class HybridReranker {
         }
     }
 
+    public record RankedEntry(
+            SearchResult result,
+            double rrfNorm,
+            double rawSimilarity,
+            double importanceNorm,
+            double outcomeNorm,
+            double salienceNorm,
+            double centralityNorm,
+            double recencyNorm,
+            double adaptiveWeight,
+            double heuristicScore
+    ) {}
+
     public List<SearchResult> rerank(String rawQuery, List<RerankCandidate> candidates, int limit, Instant now) {
+        return rerankWithFeatures(rawQuery, candidates, limit, now).stream()
+                .map(RankedEntry::result)
+                .toList();
+    }
+
+    public List<RankedEntry> rerankWithFeatures(String rawQuery, List<RerankCandidate> candidates, int limit, Instant now) {
+        if (candidates == null || candidates.isEmpty()) {
+            return List.of();
+        }
+        List<RankedEntry> scored = rerankWithFeaturesNoMmr(rawQuery, candidates, candidates.size(), now);
+        return applyMmr(scored, limit);
+    }
+
+    /**
+     * Scores and sorts candidates heuristically without applying MMR diversity truncation.
+     * Lets Stage-3 neural rerankers inspect a wider candidate pool (e.g. top-20) before MMR.
+     */
+    public List<RankedEntry> rerankWithFeaturesNoMmr(String rawQuery, List<RerankCandidate> candidates, int poolLimit, Instant now) {
         if (candidates == null || candidates.isEmpty()) {
             return List.of();
         }
@@ -84,9 +115,7 @@ public class HybridReranker {
                 .average()
                 .orElse(40.0));
 
-        record ScoredItem(SearchResult result, Set<String> tokenSet, double score) {}
-
-        List<ScoredItem> scoredPool = new ArrayList<>(candidates.size());
+        List<RankedEntry> scoredPool = new ArrayList<>(candidates.size());
         for (RerankCandidate c : candidates) {
             String titleLower = safeLower(c.result().getTitle());
             String contentLower = safeLower(c.result().getContent());
@@ -191,28 +220,46 @@ public class HybridReranker {
                     .tags(c.tags() != null ? c.tags() : List.of())
                     .build();
 
-            Set<String> docTokens = new HashSet<>(extractTokens(titleLower + " " + safeLower(truncate(contentLower, 400))));
-            scoredPool.add(new ScoredItem(res, docTokens, finalScore));
+            RankedEntry entry = new RankedEntry(
+                    res, c.rrfNorm(), c.rawSimilarity(), importance, outcome, salienceNorm,
+                    centrality, recency, c.adaptiveWeight(), finalScore);
+            scoredPool.add(entry);
         }
 
-        scoredPool.sort(Comparator.comparingDouble(ScoredItem::score).reversed());
-
-        // 4. Gentle MMR diversity pass (lambda=0.88): prevents near-duplicate notes from crowding out distinct angles
-        //    Only activates when selecting multiple distinct notes and skips penalizing exact-tie outcome tests.
-        if (limit <= 1 || scoredPool.size() <= 2) {
-            return scoredPool.stream().limit(limit).map(ScoredItem::result).toList();
+        scoredPool.sort(Comparator.comparingDouble(RankedEntry::heuristicScore).reversed());
+        if (poolLimit > 0 && scoredPool.size() > poolLimit) {
+            return new ArrayList<>(scoredPool.subList(0, poolLimit));
         }
-        List<ScoredItem> selected = new ArrayList<>(Math.min(limit, scoredPool.size()));
-        List<ScoredItem> remaining = new ArrayList<>(scoredPool);
+        return scoredPool;
+    }
+
+    /** Gentle MMR diversity pass (Jaccard > 0.55 penalty) preventing near-duplicates from crowding top results. */
+    public List<RankedEntry> applyMmr(List<RankedEntry> sortedEntries, int limit) {
+        if (sortedEntries == null || sortedEntries.isEmpty() || limit <= 0) {
+            return List.of();
+        }
+        // Only activates when selecting multiple distinct notes and skips penalizing exact-tie outcome tests.
+        if (limit <= 1 || sortedEntries.size() <= 2) {
+            return sortedEntries.stream().limit(limit).toList();
+        }
+        record TokenizedEntry(RankedEntry entry, Set<String> tokenSet, double score) {}
+        List<TokenizedEntry> remaining = new ArrayList<>(sortedEntries.size());
+        for (RankedEntry entry : sortedEntries) {
+            String titleLower = safeLower(entry.result().getTitle());
+            String contentLower = safeLower(truncate(safeLower(entry.result().getContent()), 400));
+            Set<String> docTokens = new HashSet<>(extractTokens(titleLower + " " + contentLower));
+            remaining.add(new TokenizedEntry(entry, docTokens, entry.result().getSimilarityScore()));
+        }
+        List<TokenizedEntry> selected = new ArrayList<>(Math.min(limit, remaining.size()));
         selected.add(remaining.remove(0));
 
         while (selected.size() < limit && !remaining.isEmpty()) {
             int bestIdx = 0;
             double bestMmr = -Double.MAX_VALUE;
             for (int i = 0; i < remaining.size(); i++) {
-                ScoredItem cand = remaining.get(i);
+                TokenizedEntry cand = remaining.get(i);
                 double maxSim = 0.0;
-                for (ScoredItem already : selected) {
+                for (TokenizedEntry already : selected) {
                     maxSim = Math.max(maxSim, jaccard(cand.tokenSet(), already.tokenSet()));
                 }
                 // Apply meaningful diversity penalty only to near-duplicates (>0.55 Jaccard overlap)
@@ -225,7 +272,7 @@ public class HybridReranker {
             }
             selected.add(remaining.remove(bestIdx));
         }
-        return selected.stream().map(ScoredItem::result).toList();
+        return selected.stream().map(TokenizedEntry::entry).toList();
     }
 
     private int countWords(String text) {
