@@ -86,7 +86,11 @@ public class EnvelopeCryptoService {
     @Value("${app.jwt.secret:}")
     private String jwtSecretFallback;
 
+    @Value("${app.crypto.allow-legacy-jwt-kek-fallback:true}")
+    private boolean allowLegacyJwtKekFallback = true;
+
     private volatile byte[] masterKek;
+    private volatile byte[] legacyJwtKek;
     private volatile SecretKeySpec redisCacheKeySpec;
     private volatile SecretKeySpec mlTelemetryHmacKeySpec;
 
@@ -104,6 +108,7 @@ public class EnvelopeCryptoService {
     public void init() {
         boolean prodActive = isProdProfile();
         boolean hasDedicated = configuredMasterKey != null && !configuredMasterKey.isBlank();
+        this.legacyJwtKek = null;
 
         if (hasDedicated) {
             String trimmed = configuredMasterKey.trim();
@@ -112,7 +117,12 @@ public class EnvelopeCryptoService {
                         "BRAIN_MASTER_KEY is too short for production (minimum 32 characters / 256-bit Base64 key required).");
             }
             this.masterKek = decodeOrDeriveKek(trimmed, "dme-master-kek-v1");
-            log.info("EnvelopeCryptoService initialized with dedicated BRAIN_MASTER_KEY ({})", ALGORITHM);
+            if (allowLegacyJwtKekFallback && jwtSecretFallback != null && !jwtSecretFallback.isBlank()) {
+                this.legacyJwtKek = decodeOrDeriveKek(jwtSecretFallback, "dme-dev-kek-derived-v1");
+                log.info("EnvelopeCryptoService initialized with dedicated BRAIN_MASTER_KEY ({}); legacy JWT_SECRET KEK unwrap fallback enabled", ALGORITHM);
+            } else {
+                log.info("EnvelopeCryptoService initialized with dedicated BRAIN_MASTER_KEY ({})", ALGORITHM);
+            }
         } else if (prodActive || requireMasterKey) {
             throw new IllegalStateException(
                     "BRAIN_MASTER_KEY is required when running in production (or app.crypto.require-master-key=true). "
@@ -336,7 +346,18 @@ public class EnvelopeCryptoService {
         if (row == null) return null;
 
         byte[] wrapAad = ("wrap|" + userId + "|v" + row.getKeyVersion()).getBytes(StandardCharsets.UTF_8);
-        byte[] rawUmk = aesGcmDecrypt(new SecretKeySpec(masterKek, "AES"), row.getWrapIv(), wrapAad, row.getWrappedDek());
+        byte[] rawUmk;
+        try {
+            rawUmk = aesGcmDecrypt(new SecretKeySpec(masterKek, "AES"), row.getWrapIv(), wrapAad, row.getWrappedDek());
+        } catch (IllegalStateException ex) {
+            if (legacyJwtKek == null || !(ex.getCause() instanceof javax.crypto.AEADBadTagException)) {
+                throw ex;
+            }
+            rawUmk = aesGcmDecrypt(new SecretKeySpec(legacyJwtKek, "AES"), row.getWrapIv(), wrapAad, row.getWrappedDek());
+            log.warn("Unwrapped user={} kv={} using legacy JWT_SECRET-derived KEK (pre-BRAIN_MASTER_KEY row). "
+                    + "Keep JWT_SECRET unchanged until all user keys are re-wrapped onto BRAIN_MASTER_KEY.",
+                    userId, row.getKeyVersion());
+        }
         CachedUserKey result = new CachedUserKey(rawUmk, row.getKeyVersion());
         umkCache.put(userId, result);
         return result;

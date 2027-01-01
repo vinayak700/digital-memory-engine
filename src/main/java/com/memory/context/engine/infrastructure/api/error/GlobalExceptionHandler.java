@@ -145,12 +145,34 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(IllegalStateException.class)
-    public ResponseEntity<ApiErrorResponse> handleIllegalState(IllegalStateException ex) {
+    public ResponseEntity<ApiErrorResponse> handleIllegalState(
+            IllegalStateException ex,
+            HttpServletRequest request) {
+        String msg = ex.getMessage();
+        if (isCryptoInternalError(msg)) {
+            log.error("Encrypted data access failed on {}: {}", request.getRequestURI(), msg, ex);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(
+                    ApiErrorResponse.builder()
+                            .code("ENCRYPTION_ERROR")
+                            .message("We couldn't unlock your encrypted data right now. Please try again shortly.")
+                            .build());
+        }
         return ResponseEntity.status(HttpStatus.CONFLICT).body(
                 ApiErrorResponse.builder()
                         .code("INVALID_STATE")
-                        .message(ex.getMessage())
+                        .message(msg)
                         .build());
+    }
+
+    private static boolean isCryptoInternalError(String msg) {
+        if (msg == null) return false;
+        return msg.contains("AES-256-GCM")
+                || msg.contains("AES/GCM")
+                || msg.contains("HKDF-SHA256")
+                || msg.contains("HMAC-SHA256")
+                || msg.contains("PBKDF2")
+                || msg.contains("Encryption key not found")
+                || msg.contains("crypto-shredded");
     }
 
     @ExceptionHandler(org.springframework.web.HttpRequestMethodNotSupportedException.class)
