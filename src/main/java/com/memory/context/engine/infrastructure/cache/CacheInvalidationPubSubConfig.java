@@ -77,7 +77,24 @@ public class CacheInvalidationPubSubConfig {
         };
 
         container.addMessageListener(listener, new ChannelTopic(CHANNEL));
+        container.setAutoStartup(false);
         return container;
+    }
+
+    @Bean
+    public org.springframework.context.ApplicationListener<org.springframework.boot.context.event.ApplicationReadyEvent>
+            cacheInvalidationStarter(
+                    RedisMessageListenerContainer container,
+                    @org.springframework.beans.factory.annotation.Qualifier("taskExecutor") java.util.concurrent.Executor taskExecutor) {
+        return event -> taskExecutor.execute(() -> {
+            try {
+                if (!container.isRunning()) {
+                    container.start();
+                }
+            } catch (Exception e) {
+                log.warn("Fail-open Redis Pub/Sub listener did not start (L1 cache still active locally): {}", e.getMessage());
+            }
+        });
     }
 
     public static void publish(StringRedisTemplate template, String scope, String userId) {

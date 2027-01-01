@@ -77,6 +77,9 @@ public class AuthController {
     @Value("${app.auth.max-devices:2}")
     private int maxDevices;
 
+    @Value("${app.cors.allowed-origins:http://localhost:5173,http://localhost:3000}")
+    private String allowedOrigins;
+
     private record PendingSessionChallenge(Long userId, boolean rememberMe) {}
 
     private final com.github.benmanes.caffeine.cache.Cache<String, PendingSessionChallenge> sessionLimitChallenges =
@@ -245,6 +248,11 @@ public class AuthController {
         String username = request.getUsername().trim().toLowerCase(Locale.ROOT);
         String email = request.getEmail().trim().toLowerCase(Locale.ROOT);
 
+        if (username.startsWith("__")) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("message", "That username is reserved"));
+        }
+
         if (userRepository.existsByUsernameIgnoreCase(username)) {
             return ResponseEntity.status(HttpStatus.CONFLICT)
                     .body(Map.of("message", "That username is already taken"));
@@ -357,7 +365,12 @@ public class AuthController {
             @RequestBody(required = false) Map<String, String> body,
             HttpServletRequest request,
             HttpServletResponse response) {
-        String rawRefresh = extractRefreshCookie(request);
+        String cookieRefresh = extractRefreshCookie(request);
+        if (!isTrustedCookieOrigin(request, cookieRefresh != null && !cookieRefresh.isBlank())) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of("message", "Untrusted request origin"));
+        }
+        String rawRefresh = cookieRefresh;
         if ((rawRefresh == null || rawRefresh.isBlank()) && body != null) {
             String fromBody = body.get("refreshToken");
             if (fromBody != null && !fromBody.isBlank()) {
@@ -423,7 +436,12 @@ public class AuthController {
             @RequestBody(required = false) Map<String, String> body,
             HttpServletRequest request,
             HttpServletResponse response) {
-        String rawRefresh = extractRefreshCookie(request);
+        String cookieRefresh = extractRefreshCookie(request);
+        if (!isTrustedCookieOrigin(request, cookieRefresh != null && !cookieRefresh.isBlank())) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of("message", "Untrusted request origin"));
+        }
+        String rawRefresh = cookieRefresh;
         if ((rawRefresh == null || rawRefresh.isBlank()) && body != null) {
             String fromBody = body.get("refreshToken");
             if (fromBody != null && !fromBody.isBlank()) {
@@ -876,6 +894,72 @@ public class AuthController {
                 .maxAge(Duration.ZERO)
                 .build();
         response.addHeader(HttpHeaders.SET_COOKIE, cookie.toString());
+    }
+
+    private boolean isTrustedCookieOrigin(HttpServletRequest request, boolean usingCookie) {
+        String origin = request.getHeader(HttpHeaders.ORIGIN);
+        if (origin != null && !origin.isBlank()) {
+            String normalized = normalizeOrigin(origin, false);
+            return normalized != null && isAllowedOrigin(normalized);
+        }
+        if (!usingCookie) {
+            return true;
+        }
+        String fetchSite = request.getHeader("Sec-Fetch-Site");
+        if (fetchSite != null && "cross-site".equalsIgnoreCase(fetchSite.trim())) {
+            return false;
+        }
+        String referer = request.getHeader(HttpHeaders.REFERER);
+        if (referer != null && !referer.isBlank()) {
+            String refOrigin = normalizeOrigin(referer, true);
+            return refOrigin != null && isAllowedOrigin(refOrigin);
+        }
+        return true;
+    }
+
+    private boolean isAllowedOrigin(String normalizedOrigin) {
+        if (allowedOrigins == null || allowedOrigins.isBlank()) {
+            return false;
+        }
+        for (String allowed : allowedOrigins.split(",")) {
+            String normAllowed = normalizeOrigin(allowed, false);
+            if (normAllowed != null && normAllowed.equals(normalizedOrigin)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String normalizeOrigin(String raw, boolean allowPath) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            java.net.URI uri = java.net.URI.create(raw.trim());
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null || uri.getRawUserInfo() != null) {
+                return null;
+            }
+            String lowerScheme = scheme.toLowerCase(Locale.ROOT);
+            if (!"http".equals(lowerScheme) && !"https".equals(lowerScheme)) {
+                return null;
+            }
+            if (!allowPath) {
+                if ((uri.getRawPath() != null && !uri.getRawPath().isEmpty())
+                        || uri.getRawQuery() != null
+                        || uri.getRawFragment() != null) {
+                    return null;
+                }
+            }
+            int port = uri.getPort();
+            boolean defaultPort = (port == -1)
+                    || ("http".equals(lowerScheme) && port == 80)
+                    || ("https".equals(lowerScheme) && port == 443);
+            return lowerScheme + "://" + host.toLowerCase(Locale.ROOT) + (defaultPort ? "" : ":" + port);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
     }
 
     private String extractRefreshCookie(HttpServletRequest request) {

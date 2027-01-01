@@ -179,6 +179,18 @@ public class FieldEncryptionService {
         return hashed.toArray(new String[0]);
     }
 
+    public String[] computeQueryTitleBlindTokens(String userId, String query) {
+        if (userId == null || userId.isBlank() || query == null || query.isBlank()) {
+            return new String[0];
+        }
+        Set<String> hashed = new LinkedHashSet<>();
+        for (String tok : tokenize(query)) {
+            if (hashed.size() >= 10) break;
+            hashed.add(cryptoService.hmacUserHex(userId, BLIND_TOKEN_DOMAIN, "t:" + tok, BLIND_HEX_CHARS));
+        }
+        return hashed.toArray(new String[0]);
+    }
+
     public String blindHashHex(String userId, String domain, String value, int hexChars) {
         return cryptoService.hmacUserHex(userId, domain, value, hexChars);
     }

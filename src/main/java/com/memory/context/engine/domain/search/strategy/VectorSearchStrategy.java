@@ -255,15 +255,19 @@ public class VectorSearchStrategy implements SearchStrategy {
         if (queryTokens.length == 0) {
             return List.of();
         }
-        int totalQueryTokens = queryTokens.length;
+        String[] titleTokens = fieldCrypto.computeQueryTitleBlindTokens(userId, query);
+        double maxPossibleScore = 1.5 * queryTokens.length;
         return jdbcTemplate.query(
                 connection -> {
                     var ps = connection.prepareStatement(
                             """
                                     SELECT id, title, content,
-                                           (SELECT COUNT(*)::float8
-                                              FROM unnest(search_tokens) tok
-                                             WHERE tok = ANY(?)) / ? AS overlap
+                                           ((SELECT COUNT(*)::float8
+                                               FROM unnest(search_tokens) tok
+                                              WHERE tok = ANY(?))
+                                            + 0.5 * (SELECT COUNT(*)::float8
+                                                       FROM unnest(search_tokens) tok
+                                                      WHERE tok = ANY(?))) / ? AS overlap
                                     FROM memories
                                     WHERE user_id = ?
                                       AND archived = false
@@ -273,11 +277,13 @@ public class VectorSearchStrategy implements SearchStrategy {
                                     LIMIT ?
                                     """);
                     var sqlArr = connection.createArrayOf("text", queryTokens);
+                    var titleSqlArr = connection.createArrayOf("text", titleTokens);
                     ps.setArray(1, sqlArr);
-                    ps.setDouble(2, totalQueryTokens);
-                    ps.setString(3, userId);
-                    ps.setArray(4, sqlArr);
-                    ps.setInt(5, limit);
+                    ps.setArray(2, titleSqlArr);
+                    ps.setDouble(3, maxPossibleScore);
+                    ps.setString(4, userId);
+                    ps.setArray(5, sqlArr);
+                    ps.setInt(6, limit);
                     return ps;
                 },
                 (rs, rowNum) -> SearchResult.builder()

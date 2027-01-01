@@ -34,6 +34,8 @@ public class EmbeddingService {
 
     private static final String REDIS_QEMB_PREFIX = "dme:qemb:";
     private static final Duration QUERY_CACHE_TTL = Duration.ofHours(24);
+    private static final byte[] QEMB_MAGIC = "DMQE1".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] QEMB_AAD = "dme-qemb-val-v1".getBytes(StandardCharsets.UTF_8);
 
     private final JdbcTemplate jdbcTemplate;
     private final ApplicationEventPublisher eventPublisher;
@@ -41,6 +43,8 @@ public class EmbeddingService {
     private final EmbeddingProvider embeddingProvider;
     private final StringRedisTemplate stringRedisTemplate;
     private final com.memory.context.engine.domain.brain.crypto.FieldEncryptionService fieldCrypto;
+    @Autowired(required = false)
+    private com.memory.context.engine.domain.brain.crypto.EnvelopeCryptoService cryptoService;
 
     private final Cache<String, float[]> l1QueryCache = Caffeine.newBuilder()
             .maximumSize(1000)
@@ -85,18 +89,20 @@ public class EmbeddingService {
             return Optional.empty();
         }
         String norm = query.trim().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
-        String cacheKey = sha256Hex(embeddingProvider.getProviderName() + ":" + embeddingProvider.getDimension() + ":" + norm);
+        String rawKey = embeddingProvider.getProviderName() + ":" + embeddingProvider.getDimension() + ":" + norm;
+        String cacheKey = computeQueryCacheKey(rawKey);
 
         float[] l1 = l1QueryCache.getIfPresent(cacheKey);
         if (l1 != null) {
             return Optional.of(l1);
         }
 
-        if (stringRedisTemplate != null) {
+        boolean canUseEncryptedRedis = stringRedisTemplate != null && cryptoService != null;
+        if (canUseEncryptedRedis) {
             try {
                 String encoded = stringRedisTemplate.opsForValue().get(REDIS_QEMB_PREFIX + cacheKey);
                 if (encoded != null && !encoded.isBlank()) {
-                    float[] decoded = decodeFloats(encoded, embeddingProvider.getDimension());
+                    float[] decoded = decryptFloats(encoded, embeddingProvider.getDimension());
                     if (decoded != null) {
                         l1QueryCache.put(cacheKey, decoded);
                         return Optional.of(decoded);
@@ -111,9 +117,12 @@ public class EmbeddingService {
         if (fresh.isPresent()) {
             float[] vec = fresh.get();
             l1QueryCache.put(cacheKey, vec);
-            if (stringRedisTemplate != null) {
+            if (canUseEncryptedRedis) {
                 try {
-                    stringRedisTemplate.opsForValue().set(REDIS_QEMB_PREFIX + cacheKey, encodeFloats(vec), QUERY_CACHE_TTL);
+                    String encrypted = encryptFloats(vec);
+                    if (encrypted != null) {
+                        stringRedisTemplate.opsForValue().set(REDIS_QEMB_PREFIX + cacheKey, encrypted, QUERY_CACHE_TTL);
+                    }
                 } catch (Exception e) {
                     log.debug("Query embedding L2 SET skipped: {}", e.getMessage());
                 }
@@ -122,14 +131,64 @@ public class EmbeddingService {
         return fresh;
     }
 
+    private String computeQueryCacheKey(String rawKey) {
+        if (cryptoService != null) {
+            try {
+                javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+                mac.init(new javax.crypto.spec.SecretKeySpec(cryptoService.getRedisCacheKey().getEncoded(), "HmacSHA256"));
+                byte[] tag = mac.doFinal(("qemb:key:" + rawKey).getBytes(StandardCharsets.UTF_8));
+                return HexFormat.of().formatHex(tag).substring(0, 32);
+            } catch (Exception e) {
+                log.debug("HMAC cache key derivation failed, falling back to L1 hash: {}", e.getMessage());
+            }
+        }
+        return sha256Hex(rawKey);
+    }
+
+    private String encryptFloats(float[] vec) {
+        if (cryptoService == null) return null;
+        byte[] plain = encodeFloatBytes(vec);
+        byte[] iv = cryptoService.randomBytes(com.memory.context.engine.domain.brain.crypto.EnvelopeCryptoService.IV_BYTES);
+        byte[] ct = cryptoService.encryptWithKey(cryptoService.getRedisCacheKey(), iv, QEMB_AAD, plain);
+        byte[] packed = new byte[QEMB_MAGIC.length + iv.length + ct.length];
+        System.arraycopy(QEMB_MAGIC, 0, packed, 0, QEMB_MAGIC.length);
+        System.arraycopy(iv, 0, packed, QEMB_MAGIC.length, iv.length);
+        System.arraycopy(ct, 0, packed, QEMB_MAGIC.length + iv.length, ct.length);
+        return Base64.getEncoder().encodeToString(packed);
+    }
+
+    private float[] decryptFloats(String b64, int expectedDim) {
+        if (cryptoService == null) return null;
+        byte[] packed = Base64.getDecoder().decode(b64);
+        int ivStart = QEMB_MAGIC.length;
+        int ctStart = ivStart + com.memory.context.engine.domain.brain.crypto.EnvelopeCryptoService.IV_BYTES;
+        if (packed.length <= ctStart + com.memory.context.engine.domain.brain.crypto.EnvelopeCryptoService.TAG_BYTES) {
+            return null;
+        }
+        for (int i = 0; i < QEMB_MAGIC.length; i++) {
+            if (packed[i] != QEMB_MAGIC[i]) return null;
+        }
+        byte[] iv = java.util.Arrays.copyOfRange(packed, ivStart, ctStart);
+        byte[] ct = java.util.Arrays.copyOfRange(packed, ctStart, packed.length);
+        byte[] plain = cryptoService.decryptWithKey(cryptoService.getRedisCacheKey(), iv, QEMB_AAD, ct);
+        return decodeFloatBytes(plain, expectedDim);
+    }
+
     static String encodeFloats(float[] vec) {
+        return Base64.getEncoder().encodeToString(encodeFloatBytes(vec));
+    }
+
+    private static byte[] encodeFloatBytes(float[] vec) {
         ByteBuffer buf = ByteBuffer.allocate(vec.length * 4).order(ByteOrder.LITTLE_ENDIAN);
         for (float v : vec) buf.putFloat(v);
-        return Base64.getEncoder().encodeToString(buf.array());
+        return buf.array();
     }
 
     static float[] decodeFloats(String b64, int expectedDim) {
-        byte[] raw = Base64.getDecoder().decode(b64);
+        return decodeFloatBytes(Base64.getDecoder().decode(b64), expectedDim);
+    }
+
+    private static float[] decodeFloatBytes(byte[] raw, int expectedDim) {
         if (raw.length != expectedDim * 4) return null;
         ByteBuffer buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
         float[] vec = new float[expectedDim];

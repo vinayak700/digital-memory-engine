@@ -163,7 +163,40 @@ public class BrainConsolidationService {
 
     public List<PersonalBrainModelRepository.VersionSummaryView> listVersions(String userId, Long segmentId) {
         String scopeKey = validateAndResolveScope(userId, segmentId);
-        return readTxTemplate.execute(s -> modelRepository.findVersionSummaries(userId, scopeKey));
+        List<PersonalBrainModelRepository.VersionSummaryView> detached = readTxTemplate.execute(s -> {
+            List<PersonalBrainModelRepository.VersionSummaryView> rows = modelRepository.findVersionSummaries(userId, scopeKey);
+            if (rows == null || rows.isEmpty()) {
+                return List.of();
+            }
+            return rows.stream()
+                    .map(v -> (PersonalBrainModelRepository.VersionSummaryView) new VersionSummarySnapshot(
+                            v.getVersion(),
+                            v.getScopeKey(),
+                            decryptSummary(userId, v.getDeltaSummary()),
+                            v.getSourceMemoryCount(),
+                            v.getKeyVersion(),
+                            v.isCurrent(),
+                            v.getCreatedAt()))
+                    .toList();
+        });
+        return detached == null ? List.of() : detached;
+    }
+
+    private record VersionSummarySnapshot(
+            int version,
+            String scopeKey,
+            String deltaSummary,
+            int sourceMemoryCount,
+            int keyVersion,
+            boolean current,
+            Instant createdAt) implements PersonalBrainModelRepository.VersionSummaryView {
+        @Override public int getVersion() { return version; }
+        @Override public String getScopeKey() { return scopeKey; }
+        @Override public String getDeltaSummary() { return deltaSummary; }
+        @Override public int getSourceMemoryCount() { return sourceMemoryCount; }
+        @Override public int getKeyVersion() { return keyVersion; }
+        @Override public boolean isCurrent() { return current; }
+        @Override public Instant getCreatedAt() { return createdAt; }
     }
 
     public BrainViewResponse getVersion(String userId, Long segmentId, int version) {
@@ -179,7 +212,7 @@ public class BrainConsolidationService {
                 row.getVersion(),
                 row.getKeyVersion(),
                 EnvelopeCryptoService.ALGORITHM,
-                row.getDeltaSummary(),
+                decryptSummary(userId, row.getDeltaSummary()),
                 row.getSourceMemoryCount(),
                 totalMemories,
                 0L,
@@ -294,6 +327,14 @@ public class BrainConsolidationService {
                     ? plan.deltaSummary()
                     : "Evolved from " + ctx.deltaMemories.size() + " memories (" + opsApplied + " atomic ops).";
 
+            if (fieldCrypto == null || userId == null || userId.isBlank()) {
+                throw new IllegalStateException("Field encryption service is required to persist brain model delta summary.");
+            }
+            String storedSummary = fieldCrypto.encrypt(userId, "brain:summary", summaryText);
+            if (storedSummary == null || !com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.isEncrypted(storedSummary)) {
+                throw new IllegalStateException("Failed to encrypt brain model delta summary.");
+            }
+
             // Stage 5: Short write transaction to commit immutable vN snapshot + state
             PersonalBrainModel saved = txTemplate.execute(status -> {
                 modelRepository.clearCurrentFlag(userId, scopeKey);
@@ -307,7 +348,7 @@ public class BrainConsolidationService {
                         .hkdfSalt(encrypted.hkdfSalt())
                         .keyVersion(encrypted.keyVersion())
                         .current(true)
-                        .deltaSummary(summaryText)
+                        .deltaSummary(storedSummary)
                         .sourceMemoryCount(ctx.totalMemoryCount)
                         .lastSourceMemoryId(newLastId)
                         .build();
@@ -332,7 +373,7 @@ public class BrainConsolidationService {
             snapshotCache.put(cacheKey(userId, scopeKey), new DecryptedSnapshot(
                     saved.getVersion(),
                     saved.getKeyVersion(),
-                    saved.getDeltaSummary(),
+                    summaryText,
                     saved.getSourceMemoryCount(),
                     saved.getCreatedAt(),
                     nextPayload));
@@ -598,21 +639,45 @@ public class BrainConsolidationService {
         DecryptedSnapshot cached = snapshotCache.getIfPresent(key);
         if (cached != null) return cached;
 
+        boolean[] cacheable = {true};
         DecryptedSnapshot loaded = readTxTemplate.execute(s ->
                 modelRepository.findFirstByUserIdAndScopeKeyAndCurrentTrueOrderByVersionDesc(userId, scopeKey)
-                        .map(row -> new DecryptedSnapshot(
-                                row.getVersion(),
-                                row.getKeyVersion(),
-                                row.getDeltaSummary(),
-                                row.getSourceMemoryCount(),
-                                row.getCreatedAt(),
-                                decryptModel(row)))
+                        .map(row -> {
+                            String rawSummary = row.getDeltaSummary();
+                            String summary = decryptSummary(userId, rawSummary);
+                            if (com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.isEncrypted(rawSummary)
+                                    && (summary == null || summary.isEmpty())) {
+                                log.warn("Encrypted brain delta_summary failed to decrypt for user={} scope={} v{}; skipping L1 cache",
+                                        userId, scopeKey, row.getVersion());
+                                cacheable[0] = false;
+                            }
+                            return new DecryptedSnapshot(
+                                    row.getVersion(),
+                                    row.getKeyVersion(),
+                                    summary,
+                                    row.getSourceMemoryCount(),
+                                    row.getCreatedAt(),
+                                    decryptModel(row));
+                        })
                         .orElseGet(() -> new DecryptedSnapshot(
                                 0, 1, "Not evolved yet — click Evolve Brain Now to compile your first encrypted version.",
                                 0, null, BrainModelPayload.empty())));
 
-        snapshotCache.put(key, loaded);
+        if (cacheable[0]) {
+            snapshotCache.put(key, loaded);
+        }
         return loaded;
+    }
+
+    private String decryptSummary(String userId, String raw) {
+        if (raw == null) return null;
+        if (fieldCrypto == null) {
+            if (com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.isEncrypted(raw)) {
+                throw new IllegalStateException("Field encryption service is required to decrypt brain model delta summary.");
+            }
+            return raw;
+        }
+        return fieldCrypto.decrypt(userId, "brain:summary", raw);
     }
 
     private BrainModelPayload decryptModel(PersonalBrainModel row) {
