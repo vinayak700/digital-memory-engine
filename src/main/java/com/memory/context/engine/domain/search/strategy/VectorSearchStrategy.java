@@ -42,6 +42,10 @@ public class VectorSearchStrategy implements SearchStrategy {
     private org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.ml.RankTelemetryService> telemetryProvider;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.ml.RerankerProvider> rerankerProvider;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.ml.ContextualBanditRrfRouter> banditRouterProvider;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.ml.LearnedRankerModel> learnedRankerProvider;
 
     private TransactionTemplate readOnlyTx() {
         TransactionTemplate tt = new TransactionTemplate(transactionManager);
@@ -62,6 +66,14 @@ public class VectorSearchStrategy implements SearchStrategy {
             return List.of();
         }
 
+        var bandit = banditRouterProvider != null ? banditRouterProvider.getIfAvailable() : null;
+        var fusionWeights = bandit != null
+                ? bandit.routeWeights(query)
+                : com.memory.context.engine.domain.ml.ContextualBanditRrfRouter.DEFAULT_WEIGHTS;
+        double wVector = fusionWeights.vectorWeight();
+        double wFts = fusionWeights.ftsWeight();
+        double wTrgm = fusionWeights.trgmWeight();
+
         int candidateLimit = Math.max(limit * 4, 24);
         Map<Long, FusedCandidate> fused = new LinkedHashMap<>();
 
@@ -71,7 +83,7 @@ public class VectorSearchStrategy implements SearchStrategy {
             try {
                 String vectorLiteral = EmbeddingService.arrayToVectorString(queryEmbedding.get());
                 List<SearchResult> vectorResults = executeVectorSearch(vectorLiteral, userId, candidateLimit);
-                accumulateRrf(fused, vectorResults, WEIGHT_VECTOR);
+                accumulateRrf(fused, vectorResults, wVector);
             } catch (Exception e) {
                 log.warn("Vector search failed, continuing with blind-index/FTS: {}", e.getMessage());
             }
@@ -80,7 +92,7 @@ public class VectorSearchStrategy implements SearchStrategy {
         // 2. Encrypted blind-index GIN keyword search (O(log N), zero plaintext in SQL index)
         try {
             List<SearchResult> blindResults = executeBlindTokenSearch(query, userId, candidateLimit);
-            accumulateRrf(fused, blindResults, WEIGHT_FTS);
+            accumulateRrf(fused, blindResults, wFts);
         } catch (Exception e) {
             log.debug("Blind-index search skipped: {}", e.getMessage());
         }
@@ -89,7 +101,7 @@ public class VectorSearchStrategy implements SearchStrategy {
         if (fused.size() < Math.min(limit * 2, 12)) {
             try {
                 List<SearchResult> ftsResults = executeFullTextSearch(query, userId, candidateLimit);
-                accumulateRrf(fused, ftsResults, WEIGHT_FTS);
+                accumulateRrf(fused, ftsResults, wFts);
             } catch (Exception e) {
                 log.warn("FTS search failed, falling back to trigram/ILIKE: {}", e.getMessage());
             }
@@ -99,7 +111,7 @@ public class VectorSearchStrategy implements SearchStrategy {
         if (fused.size() < Math.min(limit, 5)) {
             try {
                 List<SearchResult> trgmResults = executeTrigramSearch(query, userId, candidateLimit);
-                accumulateRrf(fused, trgmResults, WEIGHT_TRGM);
+                accumulateRrf(fused, trgmResults, wTrgm);
             } catch (Exception e) {
                 log.warn("Trigram search failed, falling back to ILIKE: {}", e.getMessage());
             }
@@ -109,7 +121,7 @@ public class VectorSearchStrategy implements SearchStrategy {
         if (fused.isEmpty()) {
             try {
                 List<SearchResult> likeResults = executeFallbackLikeSearch(query, userId, candidateLimit);
-                accumulateRrf(fused, likeResults, WEIGHT_TRGM);
+                accumulateRrf(fused, likeResults, wTrgm);
             } catch (Exception e) {
                 log.warn("Fallback LIKE search failed: {}", e.getMessage());
             }
@@ -216,8 +228,21 @@ public class VectorSearchStrategy implements SearchStrategy {
                 rankedEntries = poolEntries.stream().limit(limit).toList();
             }
         } else {
-            rankedEntries = new ArrayList<>(
-                    hybridReranker.rerankWithFeatures(query, rerankCandidates, limit, Instant.now()));
+            var learnedModel = learnedRankerProvider != null ? learnedRankerProvider.getIfAvailable() : null;
+            if (learnedModel != null && learnedModel.isActive()) {
+                List<HybridReranker.RankedEntry> scored = new ArrayList<>(
+                        hybridReranker.rerankWithFeaturesNoMmr(query, rerankCandidates, rerankCandidates.size(), Instant.now()));
+                for (HybridReranker.RankedEntry e : scored) {
+                    e.result().setSimilarityScore(learnedModel.score(e));
+                }
+                scored.sort(Comparator.comparingDouble(
+                        (HybridReranker.RankedEntry e) -> e.result().getSimilarityScore()).reversed());
+                rankedEntries = hybridReranker.applyMmr(scored, limit);
+                rankerVersion = learnedModel.getVersion();
+            } else {
+                rankedEntries = new ArrayList<>(
+                        hybridReranker.rerankWithFeatures(query, rerankCandidates, limit, Instant.now()));
+            }
         }
 
         // Apply similarityThreshold BEFORE assigning position_shown and logging impressions.

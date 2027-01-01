@@ -52,6 +52,16 @@ public class BrainXRayService {
         this(jdbcTemplate, null);
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.ml.BeliefEvolutionClassifier> beliefClassifierProvider;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.beans.factory.ObjectProvider<com.memory.context.engine.domain.ml.EmbeddingClusteringService> clusteringProvider;
+
+    private final com.memory.context.engine.domain.ml.DeterministicBeliefClassifier defaultBeliefClassifier =
+            new com.memory.context.engine.domain.ml.DeterministicBeliefClassifier();
+    private final com.memory.context.engine.domain.ml.EmbeddingClusteringService defaultClusteringService =
+            new com.memory.context.engine.domain.ml.EmbeddingClusteringService();
+
     private final com.github.benmanes.caffeine.cache.Cache<String, XRaySnapshot> l1Cache =
             com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
                     .maximumSize(500)
@@ -134,8 +144,8 @@ public class BrainXRayService {
                 userId, MAX_NODES);
 
         if (nodes.isEmpty()) {
-            return new XRaySnapshot(List.of(), List.of(), List.of(), List.of(),
-                    new XRaySummary(0, 0, 0, 0, 0, 0));
+            return new XRaySnapshot(List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+                    new XRaySummary(0, 0, 0, 0, 0, 0, 0, 0, 0));
         }
 
         Long[] visibleIds = nodes.stream().map(NodeInfo::id).toArray(Long[]::new);
@@ -172,16 +182,132 @@ public class BrainXRayService {
                             reason == null ? "" : reason);
                 });
 
-        return analyze(nodes, edges);
+        // Phase M1b: load decrypted content snippets deterministically for top-6 CONTRADICTS & SUPERSEDES edges.
+        Set<Long> conflictNodeIds = new LinkedHashSet<>();
+        edges.stream()
+                .filter(e -> e.type() == RelationshipType.CONTRADICTS)
+                .sorted(Comparator.comparingDouble(EdgeInfo::strength).reversed())
+                .limit(6)
+                .forEach(e -> {
+                    conflictNodeIds.add(e.sourceId());
+                    conflictNodeIds.add(e.targetId());
+                });
+        edges.stream()
+                .filter(e -> e.type() == RelationshipType.SUPERSEDES)
+                .sorted(Comparator.comparingDouble(EdgeInfo::strength).reversed())
+                .limit(6)
+                .forEach(e -> {
+                    conflictNodeIds.add(e.sourceId());
+                    conflictNodeIds.add(e.targetId());
+                });
+        Map<Long, String> contentSnippets = loadContentSnippets(userId, conflictNodeIds);
+
+        // Phase M1c/M1d: bounded cosine clustering & soft alias suggestions (strictly fail-open).
+        List<com.memory.context.engine.domain.ml.EmbeddingClusteringService.ThemeCluster> themes = List.of();
+        List<com.memory.context.engine.domain.ml.EmbeddingClusteringService.AliasSuggestion> aliasSuggestions = List.of();
+        try {
+            Map<Long, NodeInfo> nodeById = new HashMap<>(nodes.size());
+            for (NodeInfo n : nodes) nodeById.put(n.id(), n);
+            List<com.memory.context.engine.domain.ml.EmbeddingClusteringService.EmbeddedNote> embedded =
+                    loadBoundedEmbeddings(userId, visibleIds, nodeById);
+            if (embedded.size() >= 2) {
+                Set<String> edgeKeys = new HashSet<>(edges.size());
+                for (EdgeInfo e : edges) {
+                    edgeKeys.add(com.memory.context.engine.domain.ml.EmbeddingClusteringService.edgeKey(e.sourceId(), e.targetId()));
+                }
+                var clustering = clusteringProvider != null ? clusteringProvider.getIfAvailable() : null;
+                if (clustering == null) clustering = defaultClusteringService;
+                themes = clustering.discoverThemes(
+                        embedded, edgeKeys, com.memory.context.engine.domain.ml.EmbeddingClusteringService.DEFAULT_THEME_THRESHOLD);
+                aliasSuggestions = clustering.suggestAliases(
+                        embedded, com.memory.context.engine.domain.ml.EmbeddingClusteringService.DEFAULT_ALIAS_THRESHOLD);
+            }
+        } catch (Exception ex) {
+            log.debug("X-Ray embedding clustering skipped: {}", ex.getMessage());
+        }
+
+        return analyze(nodes, edges, contentSnippets, themes, aliasSuggestions);
+    }
+
+    private Map<Long, String> loadContentSnippets(String userId, Set<Long> ids) {
+        if (ids.isEmpty()) return Map.of();
+        Long[] arr = ids.stream().limit(24).toArray(Long[]::new);
+        Map<Long, String> out = new HashMap<>();
+        try {
+            jdbcTemplate.query(
+                    connection -> {
+                        var ps = connection.prepareStatement(
+                                "SELECT id, content FROM memories WHERE user_id = ? AND id = ANY(?)");
+                        ps.setString(1, userId);
+                        ps.setArray(2, connection.createArrayOf("bigint", arr));
+                        return ps;
+                    },
+                    rs -> {
+                        String raw = rs.getString("content");
+                        String dec = (raw != null && fieldCrypto != null)
+                                ? fieldCrypto.decrypt(userId, com.memory.context.engine.domain.brain.crypto.FieldEncryptionService.SCOPE_MEM_CONTENT, raw)
+                                : raw;
+                        if (dec != null) {
+                            out.put(rs.getLong("id"), dec.length() > 600 ? dec.substring(0, 600) : dec);
+                        }
+                    });
+        } catch (Exception ex) {
+            log.debug("X-Ray conflict snippet load skipped: {}", ex.getMessage());
+        }
+        return out;
+    }
+
+    private List<com.memory.context.engine.domain.ml.EmbeddingClusteringService.EmbeddedNote> loadBoundedEmbeddings(
+            String userId,
+            Long[] visibleIds,
+            Map<Long, NodeInfo> nodeById) {
+        if (visibleIds == null || visibleIds.length == 0) return List.of();
+        List<com.memory.context.engine.domain.ml.EmbeddingClusteringService.EmbeddedNote> out = new ArrayList<>();
+        jdbcTemplate.query(
+                connection -> {
+                    var ps = connection.prepareStatement(
+                            """
+                                    SELECT id, embedding::text AS vec_text
+                                    FROM memories
+                                    WHERE user_id = ? AND archived = false AND embedding IS NOT NULL AND id = ANY(?)
+                                    ORDER BY activation_score DESC, importance_score DESC, created_at DESC
+                                    LIMIT ?
+                                    """);
+                    ps.setString(1, userId);
+                    ps.setArray(2, connection.createArrayOf("bigint", visibleIds));
+                    ps.setInt(3, com.memory.context.engine.domain.ml.EmbeddingClusteringService.MAX_CLUSTER_INPUT);
+                    return ps;
+                },
+                rs -> {
+                    long id = rs.getLong("id");
+                    NodeInfo info = nodeById.get(id);
+                    if (info == null) return;
+                    float[] vec = com.memory.context.engine.domain.ml.EmbeddingClusteringService
+                            .parseVectorLiteral(rs.getString("vec_text"));
+                    if (vec != null) {
+                        out.add(new com.memory.context.engine.domain.ml.EmbeddingClusteringService.EmbeddedNote(
+                                id, info.title(), info.tags(), vec));
+                    }
+                });
+        return out;
     }
 
     /**
      * Pure deterministic graph analyzer (unit-testable with zero DB or LLM dependencies).
      */
     public XRaySnapshot analyze(List<NodeInfo> nodes, List<EdgeInfo> edges) {
+        return analyze(nodes, edges, Map.of(), List.of(), List.of());
+    }
+
+    public XRaySnapshot analyze(
+            List<NodeInfo> nodes,
+            List<EdgeInfo> edges,
+            Map<Long, String> contentSnippets,
+            List<com.memory.context.engine.domain.ml.EmbeddingClusteringService.ThemeCluster> themes,
+            List<com.memory.context.engine.domain.ml.EmbeddingClusteringService.AliasSuggestion> aliasSuggestions) {
         if (nodes == null || nodes.isEmpty()) {
-            return new XRaySnapshot(List.of(), List.of(), List.of(), List.of(),
-                    new XRaySummary(0, 0, 0, 0, 0, 0));
+            return new XRaySnapshot(List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+                    new XRaySummary(0, 0, 0, 0, 0, 0, 0, 0, 0));
         }
         Map<Long, NodeInfo> nodeMap = new LinkedHashMap<>();
         for (NodeInfo n : nodes) nodeMap.put(n.id(), n);
@@ -193,20 +319,32 @@ public class BrainXRayService {
         List<DominoInsight> dominoes = computeDominoes(nodes, validEdges, nodeMap);
         List<EchoInsight> echoes = computeStructuralEchoes(validEdges, nodeMap);
         List<OpenLoopInsight> openLoops = computeOpenLoops(nodes, validEdges);
-        List<ContradictionInsight> contradictions = computeContradictions(validEdges, nodeMap);
+        var splitBeliefs = computeContradictionsAndEvolutions(validEdges, nodeMap, contentSnippets);
+        List<ContradictionInsight> contradictions = splitBeliefs.contradictions();
+        List<ContradictionInsight> temporalUpdates = splitBeliefs.temporalUpdates();
+        List<com.memory.context.engine.domain.ml.EmbeddingClusteringService.ThemeCluster> safeThemes =
+                themes == null ? List.of() : themes;
+        List<com.memory.context.engine.domain.ml.EmbeddingClusteringService.AliasSuggestion> safeAliases =
+                aliasSuggestions == null ? List.of() : aliasSuggestions;
 
         return new XRaySnapshot(
                 dominoes,
                 echoes,
                 openLoops,
                 contradictions,
+                temporalUpdates,
+                safeThemes,
+                safeAliases,
                 new XRaySummary(
                         nodes.size(),
                         validEdges.size(),
                         dominoes.size(),
                         echoes.size(),
                         openLoops.size(),
-                        contradictions.size()));
+                        contradictions.size(),
+                        temporalUpdates.size(),
+                        safeThemes.size(),
+                        safeAliases.size()));
     }
 
     // ==================== 1. 1-Domino Causal Leverage Finder ====================
@@ -543,28 +681,61 @@ public class BrainXRayService {
                 .toList();
     }
 
-    private List<ContradictionInsight> computeContradictions(List<EdgeInfo> edges, Map<Long, NodeInfo> nodeMap) {
-        return edges.stream()
-                .filter(e -> e.type() == RelationshipType.CONTRADICTS)
+    private record BeliefSplit(List<ContradictionInsight> contradictions, List<ContradictionInsight> temporalUpdates) {}
+
+    private BeliefSplit computeContradictionsAndEvolutions(
+            List<EdgeInfo> edges,
+            Map<Long, NodeInfo> nodeMap,
+            Map<Long, String> contentSnippets) {
+        var classifier = beliefClassifierProvider != null ? beliefClassifierProvider.getIfAvailable() : null;
+        if (classifier == null) {
+            classifier = defaultBeliefClassifier;
+        }
+        Map<Long, String> snippets = contentSnippets == null ? Map.of() : contentSnippets;
+        long nliDeadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(900);
+
+        List<ContradictionInsight> realConflicts = new ArrayList<>();
+        List<ContradictionInsight> evolutions = new ArrayList<>();
+        List<EdgeInfo> candidateEdges = edges.stream()
+                .filter(e -> e.type() == RelationshipType.CONTRADICTS || e.type() == RelationshipType.SUPERSEDES)
                 .sorted(Comparator.comparingDouble(EdgeInfo::strength).reversed())
-                .limit(6)
-                .map(e -> {
-                    NodeInfo src = nodeMap.get(e.sourceId());
-                    NodeInfo tgt = nodeMap.get(e.targetId());
-                    String explanation = (e.reason() != null && !e.reason().isBlank())
-                            ? e.reason()
-                            : "These two notes pull in opposite directions.";
-                    return new ContradictionInsight(
-                            e.id(),
-                            e.type().name(),
-                            src.id(),
-                            src.title(),
-                            tgt.id(),
-                            tgt.title(),
-                            round2(e.strength()),
-                            explanation);
-                })
+                .limit(12)
                 .toList();
+
+        for (EdgeInfo e : candidateEdges) {
+            NodeInfo src = nodeMap.get(e.sourceId());
+            NodeInfo tgt = nodeMap.get(e.targetId());
+            String srcText = (src.title() == null ? "" : src.title()) + "\n" + snippets.getOrDefault(src.id(), "");
+            String tgtText = (tgt.title() == null ? "" : tgt.title()) + "\n" + snippets.getOrDefault(tgt.id(), "");
+            // Fall back to zero-latency deterministic classifier once shared 900ms NLI deadline is spent.
+            var activeClassifier = (System.nanoTime() < nliDeadlineNanos) ? classifier : defaultBeliefClassifier;
+            var verdict = activeClassifier.classify(srcText, tgtText, e.type().name());
+            String explanation = (e.reason() != null && !e.reason().isBlank())
+                    ? e.reason()
+                    : verdict.reason();
+            boolean isEvolution = e.type() == RelationshipType.SUPERSEDES
+                    || verdict.relation() == com.memory.context.engine.domain.ml.BeliefRelation.TEMPORAL_UPDATE;
+            String resolvedType = isEvolution ? "SUPERSEDES" : e.type().name();
+            ContradictionInsight item = new ContradictionInsight(
+                    e.id(),
+                    resolvedType,
+                    src.id(),
+                    src.title(),
+                    tgt.id(),
+                    tgt.title(),
+                    round2(e.strength()),
+                    explanation,
+                    verdict.relation().name(),
+                    verdict.confidence(),
+                    verdict.classifierVersion());
+            if (isEvolution) {
+                if (evolutions.size() < 6) evolutions.add(item);
+            } else if (verdict.relation() == com.memory.context.engine.domain.ml.BeliefRelation.CONTRADICTION
+                    || e.type() == RelationshipType.CONTRADICTS) {
+                if (realConflicts.size() < 6) realConflicts.add(item);
+            }
+        }
+        return new BeliefSplit(realConflicts, evolutions);
     }
 
     // ==================== Helpers ====================
@@ -684,7 +855,18 @@ public class BrainXRayService {
             long targetId,
             String targetTitle,
             double strength,
-            String explanation) {}
+            String explanation,
+            String classification,
+            double confidence,
+            String classifierVersion) {
+        public ContradictionInsight(
+                long edgeId, String type, long sourceId, String sourceTitle,
+                long targetId, String targetTitle, double strength, String explanation) {
+            this(edgeId, type, sourceId, sourceTitle, targetId, targetTitle, strength, explanation,
+                    "SUPERSEDES".equals(type) ? "TEMPORAL_UPDATE" : "CONTRADICTION", 0.7,
+                    com.memory.context.engine.domain.ml.DeterministicBeliefClassifier.VERSION);
+        }
+    }
 
     public record XRaySummary(
             int totalNodes,
@@ -692,12 +874,33 @@ public class BrainXRayService {
             int dominoCount,
             int echoCount,
             int openLoopCount,
-            int contradictionCount) {}
+            int contradictionCount,
+            int temporalUpdateCount,
+            int themeCount,
+            int aliasSuggestionCount) {
+        public XRaySummary(
+                int totalNodes, int totalEdges, int dominoCount,
+                int echoCount, int openLoopCount, int contradictionCount) {
+            this(totalNodes, totalEdges, dominoCount, echoCount, openLoopCount, contradictionCount, 0, 0, 0);
+        }
+    }
 
     public record XRaySnapshot(
             List<DominoInsight> dominoes,
             List<EchoInsight> echoes,
             List<OpenLoopInsight> openLoops,
             List<ContradictionInsight> contradictions,
-            XRaySummary summary) {}
+            List<ContradictionInsight> temporalUpdates,
+            List<com.memory.context.engine.domain.ml.EmbeddingClusteringService.ThemeCluster> emergentThemes,
+            List<com.memory.context.engine.domain.ml.EmbeddingClusteringService.AliasSuggestion> aliasSuggestions,
+            XRaySummary summary) {
+        public XRaySnapshot(
+                List<DominoInsight> dominoes,
+                List<EchoInsight> echoes,
+                List<OpenLoopInsight> openLoops,
+                List<ContradictionInsight> contradictions,
+                XRaySummary summary) {
+            this(dominoes, echoes, openLoops, contradictions, List.of(), List.of(), List.of(), summary);
+        }
+    }
 }

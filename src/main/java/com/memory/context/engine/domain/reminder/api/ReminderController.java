@@ -55,12 +55,16 @@ public class ReminderController {
     public ResponseEntity<Map<String, Object>> recordSignal(@RequestBody SignalRequest req) {
         boolean recorded = false;
         if (req != null && req.signalType() != null) {
-            recorded = adaptiveLearningService.recordSignal(currentUser(), req.memoryId(), req.edgeId(), req.signalType());
+            String safeQuery = req.query() != null && req.query().length() > 256
+                    ? req.query().substring(0, 256)
+                    : req.query();
+            recorded = adaptiveLearningService.recordSignal(
+                    currentUser(), req.memoryId(), req.edgeId(), req.signalType(), safeQuery);
         }
         return ResponseEntity.accepted().body(Map.of("ok", true, "recorded", recorded));
     }
 
-    public record SignalRequest(Long memoryId, Long edgeId, String signalType) {}
+    public record SignalRequest(Long memoryId, Long edgeId, String signalType, String query) {}
 
     private String currentUser() {
         return SecurityContextHolder.getContext().getAuthentication().getName();

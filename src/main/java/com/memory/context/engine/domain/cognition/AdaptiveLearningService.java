@@ -94,19 +94,23 @@ public class AdaptiveLearningService {
     }
 
     public boolean recordSignal(String userId, Long memoryId, Long edgeId, String rawSignalType) {
+        return recordSignal(userId, memoryId, edgeId, rawSignalType, null);
+    }
+
+    public boolean recordSignal(String userId, Long memoryId, Long edgeId, String rawSignalType, String rawQuery) {
         if (userId == null || userId.isBlank() || rawSignalType == null) return false;
         if (memoryId == null && edgeId == null) return false;
         String signal = rawSignalType.trim().toUpperCase(Locale.ROOT);
         if (!VALID_SIGNALS.contains(signal)) return false;
 
         if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
-            runAfterCommitOrNow(() -> executeSignal(userId, memoryId, edgeId, signal));
+            runAfterCommitOrNow(() -> executeSignal(userId, memoryId, edgeId, signal, rawQuery));
             return true;
         }
-        return executeSignal(userId, memoryId, edgeId, signal);
+        return executeSignal(userId, memoryId, edgeId, signal, rawQuery);
     }
 
-    private boolean executeSignal(String userId, Long memoryId, Long edgeId, String signal) {
+    private boolean executeSignal(String userId, Long memoryId, Long edgeId, String signal, String rawQuery) {
         double delta = SIGNAL_DELTAS.getOrDefault(signal, 0.0);
         boolean applied = Boolean.TRUE.equals(inNewTx(() -> {
             if (memoryId != null) {
@@ -201,7 +205,7 @@ public class AdaptiveLearningService {
             try {
                 var telemetry = telemetryProvider.getIfAvailable();
                 if (telemetry != null) {
-                    telemetry.recordSignalLabel(userId, memoryId, signal);
+                    telemetry.recordSignalLabel(userId, memoryId, signal, rawQuery);
                 }
             } catch (Exception ex) {
                 log.debug("ML telemetry label skipped: {}", ex.getMessage());

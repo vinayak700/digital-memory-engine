@@ -81,6 +81,50 @@ public class BrainConsolidationService {
 
     private final Set<String> inFlightScopes = ConcurrentHashMap.newKeySet();
 
+    private static final String REDIS_LOCK_PREFIX = "dme:consolidate-lock:";
+    private static final java.time.Duration REDIS_LOCK_TTL = java.time.Duration.ofMinutes(5);
+    private static final org.springframework.data.redis.core.script.DefaultRedisScript<Long> RELEASE_LOCK_SCRIPT =
+            new org.springframework.data.redis.core.script.DefaultRedisScript<>(
+                    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+                    Long.class);
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.data.redis.core.StringRedisTemplate stringRedisTemplate;
+
+    private String tryAcquireScopeLock(String lockKey) {
+        if (!inFlightScopes.add(lockKey)) {
+            return null;
+        }
+        String token = UUID.randomUUID().toString();
+        if (stringRedisTemplate != null) {
+            try {
+                Boolean ok = stringRedisTemplate.opsForValue()
+                        .setIfAbsent(REDIS_LOCK_PREFIX + lockKey, token, REDIS_LOCK_TTL);
+                if (!Boolean.TRUE.equals(ok)) {
+                    inFlightScopes.remove(lockKey);
+                    return null;
+                }
+            } catch (Exception e) {
+                // Fail closed when Redis is configured so two replicas cannot consolidate concurrently.
+                inFlightScopes.remove(lockKey);
+                log.warn("Redis consolidation lock unavailable — skipping consolidation to avoid cross-replica race: {}", e.getMessage());
+                return null;
+            }
+        }
+        return token;
+    }
+
+    private void releaseScopeLock(String lockKey, String token) {
+        inFlightScopes.remove(lockKey);
+        if (stringRedisTemplate != null && token != null) {
+            try {
+                stringRedisTemplate.execute(RELEASE_LOCK_SCRIPT, List.of(REDIS_LOCK_PREFIX + lockKey), token);
+            } catch (Exception e) {
+                log.debug("Redis consolidation lock release skipped: {}", e.getMessage());
+            }
+        }
+    }
+
     @Value("${app.brain.consolidation.enabled:true}")
     private boolean consolidationEnabled;
 
@@ -266,7 +310,8 @@ public class BrainConsolidationService {
     public BrainConsolidationResult consolidate(String userId, Long segmentId, boolean force) {
         String scopeKey = validateAndResolveScope(userId, segmentId);
         String lockKey = userId + ":" + scopeKey;
-        if (!inFlightScopes.add(lockKey)) {
+        String lockToken = tryAcquireScopeLock(lockKey);
+        if (lockToken == null) {
             throw new IllegalStateException("Brain model consolidation is already running for this scope.");
         }
 
@@ -387,7 +432,7 @@ public class BrainConsolidationService {
 
             return new BrainConsolidationResult(nextVersion, opsApplied, true, summaryText);
         } finally {
-            inFlightScopes.remove(lockKey);
+            releaseScopeLock(lockKey, lockToken);
         }
     }
 

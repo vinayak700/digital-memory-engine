@@ -2,30 +2,22 @@ package com.memory.context.engine.domain.ml;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.memory.context.engine.domain.llm.LlmUrlValidator;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
-import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
-import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Cloud-agnostic HTTP cross-encoder reranker client.
@@ -44,8 +36,7 @@ public class HttpRerankerClient implements RerankerProvider {
     static final int MAX_DOCS = 20;
     private static final int MAX_DOC_CHARS = 1200;
     static final int MAX_RESPONSE_BYTES = 256 * 1024;
-    static final int CIRCUIT_FAILURE_THRESHOLD = 3;
-    private static final long CIRCUIT_COOLDOWN_NANOS = TimeUnit.SECONDS.toNanos(30);
+    static final int CIRCUIT_FAILURE_THRESHOLD = SafeOutboundHttpSupport.CIRCUIT_FAILURE_THRESHOLD;
 
     private final ObjectMapper objectMapper;
     private final boolean enabled;
@@ -55,8 +46,11 @@ public class HttpRerankerClient implements RerankerProvider {
     private final String version;
     private final long timeoutMs;
     private final HttpClient httpClient;
-    private final AtomicInteger consecutiveFailures = new AtomicInteger(0);
-    private final AtomicLong circuitOpenUntilNanos = new AtomicLong(0L);
+    private final SafeOutboundHttpSupport.CircuitBreaker breaker =
+            new SafeOutboundHttpSupport.CircuitBreaker(
+                    "Reranker",
+                    SafeOutboundHttpSupport.CIRCUIT_FAILURE_THRESHOLD,
+                    SafeOutboundHttpSupport.CIRCUIT_COOLDOWN_NANOS);
 
     public HttpRerankerClient(
             ObjectMapper objectMapper,
@@ -80,32 +74,15 @@ public class HttpRerankerClient implements RerankerProvider {
             @Value("${app.ml.reranker.version:cross-encoder-v1}") String version,
             @Value("${app.ml.reranker.timeout-ms:500}") long timeoutMs) {
         this.objectMapper = objectMapper;
-        URI validated = null;
-        if (enabled) {
-            try {
-                URI candidate = LlmUrlValidator.validateEndpointUrl(endpointUrl, true, allowPrivateEndpoints);
-                String host = candidate.getHost() == null ? "" : candidate.getHost().toLowerCase(Locale.ROOT);
-                if (!allowPrivateEndpoints && "host.docker.internal".equals(host)) {
-                    throw new IllegalArgumentException("host.docker.internal requires allow-private-endpoints=true.");
-                }
-                validated = candidate;
-            } catch (IllegalArgumentException ex) {
-                log.warn("ML reranker disabled due to invalid or disallowed app.ml.reranker.url: {}", ex.getMessage());
-            }
-        }
-        this.endpointUri = validated;
-        this.enabled = enabled && validated != null;
+        this.endpointUri = enabled
+                ? SafeOutboundHttpSupport.validateMlEndpoint(endpointUrl, allowPrivateEndpoints, "app.ml.reranker.url")
+                : null;
+        this.enabled = enabled && this.endpointUri != null;
         this.shadowMode = shadowMode;
         this.apiKey = apiKey == null ? "" : apiKey.trim();
         this.version = (version == null || version.isBlank()) ? "cross-encoder-v1" : version.trim();
         this.timeoutMs = Math.max(100L, Math.min(timeoutMs, 3000L));
-        // Avoid spawning selector threads when the reranker is disabled.
-        this.httpClient = this.enabled
-                ? HttpClient.newBuilder()
-                        .connectTimeout(Duration.ofMillis(this.timeoutMs))
-                        .followRedirects(HttpClient.Redirect.NEVER)
-                        .build()
-                : null;
+        this.httpClient = this.enabled ? SafeOutboundHttpSupport.newClient(this.timeoutMs) : null;
     }
 
     @Override
@@ -124,8 +101,7 @@ public class HttpRerankerClient implements RerankerProvider {
     }
 
     boolean isCircuitOpen() {
-        long openUntil = circuitOpenUntilNanos.get();
-        return openUntil != 0L && (System.nanoTime() - openUntil) < 0L;
+        return breaker.isOpen();
     }
 
     @Override
@@ -133,7 +109,8 @@ public class HttpRerankerClient implements RerankerProvider {
         if (!enabled || httpClient == null || query == null || query.isBlank() || documents == null || documents.isEmpty()) {
             return Optional.empty();
         }
-        if (isCircuitOpen()) {
+        long epoch = breaker.tryAcquire();
+        if (epoch < 0L) {
             return Optional.empty();
         }
         int count = Math.min(documents.size(), MAX_DOCS);
@@ -155,25 +132,24 @@ public class HttpRerankerClient implements RerankerProvider {
                 req.header("Authorization", "Bearer " + apiKey);
             }
 
-            // Streaming bounded subscriber enforces byte cap as chunks arrive; .get(timeoutMs) bounds full body read.
             future = httpClient.sendAsync(req.build(), info -> HttpResponse.BodySubscribers.mapping(
-                    new BoundedByteSubscriber(MAX_RESPONSE_BYTES), bytes -> bytes));
+                    new SafeOutboundHttpSupport.BoundedByteSubscriber(MAX_RESPONSE_BYTES), bytes -> bytes));
             HttpResponse<Optional<byte[]>> resp = future.get(timeoutMs, TimeUnit.MILLISECONDS);
             if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-                recordFailure();
+                breaker.recordFailure(epoch);
                 log.debug("Reranker HTTP {} — failing open to heuristic ranker", resp.statusCode());
                 return Optional.empty();
             }
             Optional<byte[]> maybePayload = resp.body();
             if (maybePayload.isEmpty()) {
-                recordFailure();
+                breaker.recordFailure(epoch);
                 log.debug("Reranker response exceeded {} bytes — failing open", MAX_RESPONSE_BYTES);
                 return Optional.empty();
             }
 
             JsonNode scoresNode = objectMapper.readTree(maybePayload.get()).path("scores");
             if (!scoresNode.isArray() || scoresNode.size() != count) {
-                recordFailure();
+                breaker.recordFailure(epoch);
                 log.debug("Reranker returned unexpected score array length — failing open");
                 return Optional.empty();
             }
@@ -181,18 +157,17 @@ public class HttpRerankerClient implements RerankerProvider {
             for (int i = 0; i < count; i++) {
                 JsonNode n = scoresNode.get(i);
                 if (!n.isNumber()) {
-                    recordFailure();
+                    breaker.recordFailure(epoch);
                     return Optional.empty();
                 }
                 double v = n.asDouble();
                 if (!Double.isFinite(v)) {
-                    recordFailure();
+                    breaker.recordFailure(epoch);
                     return Optional.empty();
                 }
                 scores[i] = Math.max(0.0, Math.min(1.0, v));
             }
-            consecutiveFailures.set(0);
-            circuitOpenUntilNanos.set(0L);
+            breaker.recordSuccess(epoch);
             return Optional.of(scores);
         } catch (Exception e) {
             if (future != null) {
@@ -201,76 +176,9 @@ public class HttpRerankerClient implements RerankerProvider {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
-            recordFailure();
+            breaker.recordFailure(epoch);
             log.debug("Reranker call failed open: {}", e.getClass().getSimpleName());
             return Optional.empty();
-        }
-    }
-
-    private void recordFailure() {
-        int fails = consecutiveFailures.incrementAndGet();
-        if (fails >= CIRCUIT_FAILURE_THRESHOLD) {
-            circuitOpenUntilNanos.set(System.nanoTime() + CIRCUIT_COOLDOWN_NANOS);
-            log.debug("Reranker circuit opened for {}s after {} consecutive failures",
-                    TimeUnit.NANOSECONDS.toSeconds(CIRCUIT_COOLDOWN_NANOS), fails);
-        }
-    }
-
-    /** Streaming subscriber that cancels immediately once cumulative bytes exceed maxBytes. */
-    private static final class BoundedByteSubscriber implements HttpResponse.BodySubscriber<Optional<byte[]>> {
-        private final int maxBytes;
-        private final ByteArrayOutputStream buffer;
-        private final CompletableFuture<Optional<byte[]>> result = new CompletableFuture<>();
-        private Flow.Subscription subscription;
-        private int total;
-        private boolean overflowed;
-
-        BoundedByteSubscriber(int maxBytes) {
-            this.maxBytes = maxBytes;
-            this.buffer = new ByteArrayOutputStream(Math.min(4096, maxBytes));
-        }
-
-        @Override
-        public CompletionStage<Optional<byte[]>> getBody() {
-            return result;
-        }
-
-        @Override
-        public void onSubscribe(Flow.Subscription subscription) {
-            this.subscription = subscription;
-            subscription.request(Long.MAX_VALUE);
-        }
-
-        @Override
-        public void onNext(List<ByteBuffer> items) {
-            if (overflowed) return;
-            for (ByteBuffer bb : items) {
-                int remaining = bb.remaining();
-                if (remaining > maxBytes - total) {
-                    overflowed = true;
-                    subscription.cancel();
-                    result.complete(Optional.empty());
-                    return;
-                }
-                byte[] chunk = new byte[remaining];
-                bb.get(chunk);
-                buffer.write(chunk, 0, remaining);
-                total += remaining;
-            }
-        }
-
-        @Override
-        public void onError(Throwable throwable) {
-            if (!overflowed) {
-                result.completeExceptionally(throwable);
-            }
-        }
-
-        @Override
-        public void onComplete() {
-            if (!overflowed) {
-                result.complete(Optional.of(buffer.toByteArray()));
-            }
         }
     }
 }

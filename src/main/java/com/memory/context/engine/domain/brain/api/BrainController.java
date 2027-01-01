@@ -26,6 +26,12 @@ public class BrainController {
     private final com.memory.context.engine.domain.cognition.BrainDigestService brainDigestService;
     private final com.memory.context.engine.domain.cognition.DecisionSimulatorService decisionSimulatorService;
     private final com.memory.context.engine.domain.memory.service.MemoryService memoryService;
+    private final com.memory.context.engine.domain.ml.MlTelemetryMetricsService mlTelemetryMetricsService;
+
+    @GetMapping("/brain/ml-status")
+    public ResponseEntity<com.memory.context.engine.domain.ml.MlTelemetryMetricsService.MlStatusSnapshot> getMlStatus() {
+        return ResponseEntity.ok(mlTelemetryMetricsService.getStatusForUser(currentUser()));
+    }
 
     @GetMapping("/brain/digest")
     public ResponseEntity<com.memory.context.engine.domain.cognition.BrainDigestService.BrainDigest> getDigest() {

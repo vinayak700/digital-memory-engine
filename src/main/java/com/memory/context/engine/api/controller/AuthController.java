@@ -80,13 +80,70 @@ public class AuthController {
     @Value("${app.cors.allowed-origins:http://localhost:5173,http://localhost:3000}")
     private String allowedOrigins;
 
+    private static final String REDIS_SESSION_LIMIT_PREFIX = "dme:sesslimit:";
+    private static final Duration SESSION_LIMIT_TTL = Duration.ofMinutes(5);
+    private static final java.util.regex.Pattern CHALLENGE_VALUE_PATTERN = java.util.regex.Pattern.compile("^(\\d+):(true|false)$");
+
     private record PendingSessionChallenge(Long userId, boolean rememberMe) {}
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.data.redis.core.StringRedisTemplate stringRedisTemplate;
 
     private final com.github.benmanes.caffeine.cache.Cache<String, PendingSessionChallenge> sessionLimitChallenges =
             com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
                     .maximumSize(5_000)
-                    .expireAfterWrite(Duration.ofMinutes(5))
+                    .expireAfterWrite(SESSION_LIMIT_TTL)
                     .build();
+
+    private static String challengeKeyHash(String token) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(token.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (Exception e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    private void putSessionChallenge(String token, PendingSessionChallenge challenge) {
+        String keyHash = challengeKeyHash(token);
+        if (stringRedisTemplate != null) {
+            try {
+                stringRedisTemplate.opsForValue().set(
+                        REDIS_SESSION_LIMIT_PREFIX + keyHash,
+                        challenge.userId() + ":" + challenge.rememberMe(),
+                        SESSION_LIMIT_TTL);
+                return; // Never mirror into L1 when Redis succeeds (prevents cross-replica replay).
+            } catch (Exception e) {
+                log.debug("Redis session-limit challenge store fell back to L1: {}", e.getMessage());
+            }
+        }
+        sessionLimitChallenges.put(keyHash, challenge);
+    }
+
+    /** Atomically claims and removes a single-use challenge token to block concurrent replay bypasses. */
+    private PendingSessionChallenge claimSessionChallenge(String token) {
+        if (token == null || token.length() < 16 || token.length() > 160) {
+            return null;
+        }
+        String keyHash = challengeKeyHash(token);
+        if (stringRedisTemplate != null) {
+            try {
+                String raw = stringRedisTemplate.opsForValue().getAndDelete(REDIS_SESSION_LIMIT_PREFIX + keyHash);
+                if (raw == null) {
+                    // Redis is healthy and token was absent/already consumed — never fall back to L1.
+                    return null;
+                }
+                var matcher = CHALLENGE_VALUE_PATTERN.matcher(raw);
+                if (!matcher.matches()) {
+                    return null;
+                }
+                return new PendingSessionChallenge(Long.parseLong(matcher.group(1)), Boolean.parseBoolean(matcher.group(2)));
+            } catch (Exception e) {
+                log.debug("Redis session-limit challenge claim fell back to L1: {}", e.getMessage());
+            }
+        }
+        return sessionLimitChallenges.asMap().remove(keyHash);
+    }
 
     @GetMapping("/google/config")
     public ResponseEntity<Map<String, Object>> googleConfig() {
@@ -725,7 +782,7 @@ public class AuthController {
             return null;
         }
         String challengeToken = UUID.randomUUID().toString() + "-" + Long.toHexString(secureRandom.nextLong());
-        sessionLimitChallenges.put(challengeToken, new PendingSessionChallenge(user.getId(), rememberMe));
+        putSessionChallenge(challengeToken, new PendingSessionChallenge(user.getId(), rememberMe));
 
         List<SessionDto> sessionDtos = active.stream()
                 .map(rt -> SessionDto.builder()
@@ -757,15 +814,21 @@ public class AuthController {
             return ResponseEntity.badRequest()
                     .body(Map.of("message", "Choose a device to sign out before continuing."));
         }
-        PendingSessionChallenge challenge = sessionLimitChallenges.getIfPresent(req.getChallengeToken().trim());
+        String tokenKey = req.getChallengeToken().trim();
+        PendingSessionChallenge challenge = claimSessionChallenge(tokenKey);
         if (challenge == null) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("message", "This sign-in check expired. Please sign in again."));
         }
         RefreshToken target = refreshTokenRepository.findById(req.getRevokeSessionId()).orElse(null);
         if (target == null || !target.getUserId().equals(challenge.userId()) || target.getRevokedAt() != null) {
+            // Re-issue a fresh single-use challenge if the selected session was already stale.
+            String retryToken = UUID.randomUUID().toString() + "-" + Long.toHexString(secureRandom.nextLong());
+            putSessionChallenge(retryToken, challenge);
             return ResponseEntity.badRequest()
-                    .body(Map.of("message", "Selected session is no longer active."));
+                    .body(Map.of(
+                            "message", "Selected session is no longer active.",
+                            "challengeToken", retryToken));
         }
 
         target.setRevokedAt(Instant.now());
@@ -773,15 +836,16 @@ public class AuthController {
 
         User user = userRepository.findById(challenge.userId()).orElse(null);
         if (user == null || !user.isEnabled()) {
-            sessionLimitChallenges.invalidate(req.getChallengeToken().trim());
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("message", "Account not found or disabled."));
         }
 
-        // If user previously had > maxDevices legacy sessions, keep prompting until under limit
+        // If user previously had > maxDevices legacy sessions, issue a fresh single-use token for the next revoke
         List<RefreshToken> remaining = refreshTokenRepository
                 .findByUserIdAndRevokedAtIsNullAndExpiresAtAfterOrderByCreatedAtDesc(user.getId(), Instant.now());
         if (remaining.size() >= maxDevices) {
+            String nextToken = UUID.randomUUID().toString() + "-" + Long.toHexString(secureRandom.nextLong());
+            putSessionChallenge(nextToken, challenge);
             List<SessionDto> sessionDtos = remaining.stream()
                     .map(rt -> SessionDto.builder()
                             .id(rt.getId())
@@ -796,11 +860,10 @@ public class AuthController {
                     "code", "SESSION_LIMIT_REACHED",
                     "message", "Please sign out of " + (remaining.size() - maxDevices + 1) + " more device(s) to continue.",
                     "maxSessions", maxDevices,
-                    "challengeToken", req.getChallengeToken().trim(),
+                    "challengeToken", nextToken,
                     "sessions", sessionDtos));
         }
 
-        sessionLimitChallenges.invalidate(req.getChallengeToken().trim());
         user.setLastLoginAt(Instant.now());
         userRepository.save(user);
         return ResponseEntity.ok(issueSession(user, challenge.rememberMe(), httpRequest, response));
